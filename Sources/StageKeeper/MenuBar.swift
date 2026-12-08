@@ -116,6 +116,15 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         followTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.engineTick() }
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // macOS can gather every window onto the main display while the displays sleep.
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(sleptOrWoke), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(sleptOrWoke), name: .init("com.apple.screenIsUnlocked"), object: nil)
         startRadialMenu()
         DockApps.sync()
         refreshTitle()
@@ -178,7 +187,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             Engine.noticeNewWindows()
             Engine.follow()
-            if check { Engine.reconcile() }
+            if check {
+                SleepWake.tick()
+                Engine.reconcile()
+            }
             DispatchQueue.main.async {
                 self?.following = false
                 CornerCover.shared.update()
@@ -189,10 +201,13 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Displays came or went, or were rearranged: hidden windows move to the new corner. Stage
     /// Manager turned back on: hidden windows on the desktop that now shows go back.
     @objc private func screensChanged() {
+        SleepWake.interrupt()
         DispatchQueue.global(qos: .userInitiated).async {
             if Engine.active { Engine.reconcile(force: true) } else if Engine.hasHidden { Engine.revealAll() }
         }
     }
+
+    @objc private func sleptOrWoke() { SleepWake.interrupt() }
 
     private static let symbol = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: "StageKeeper")
 

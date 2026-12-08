@@ -37,6 +37,7 @@ StageKeeper updates itself from the checkout it was installed from. `install.sh`
 - **Moving a window** to another stage, or to a new stage of its own: Move in the radial menu, or **Move Front Window To** in the menu-bar menu. Background tabs of the window go with it.
 - **Closing** every window of a labelled stage keeps the label as a stage with no open windows. Move a window into it to use it again, or choose it in the menu-bar menu to forget it, which removes its label, colour, shortcut and Dock app. To remove a labelled stage that still has windows, delete it in Settings (see [Settings](#settings)).
 - Every two seconds StageKeeper checks that the screen matches the stages, and hides or shows any window that is out of step: after a display is connected or removed, an app that did not answer during a switch, or the first visit to a desktop.
+- **After sleep:** while the displays sleep, macOS can gather every window onto the main display, hidden ones included. StageKeeper records where the windows on screen are while the displays are unchanged. After the Mac wakes and the displays have stayed the same for three seconds, it moves each window macOS moved back to where it was, and puts hidden windows back in the corner. It moves each window back once at most, and stops trying two minutes after waking.
 - When StageKeeper quits, or Stage Manager is turned on, hidden windows are put back on screen. `stagekeeper reveal` does the same by hand.
 
 ### Saving and restarting

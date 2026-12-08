@@ -406,8 +406,9 @@ enum Engine {
 
     nonisolated(unsafe) private static var lastScreens: [CGRect] = []
     /// Windows the last full read could not act on, with their frame then: Accessibility does
-    /// not list them (a tab group's background tabs, some apps' windows on another desktop), so
-    /// they look out of step to the cheap check every time. Skipped by the cheap check until
+    /// not list them (a tab group's background tabs, some apps' windows on another desktop), or
+    /// they are hidden windows that may not leave the screen, so they look out of step to the
+    /// cheap check every time. Skipped by the cheap check until
     /// their frame changes, so they do not cause a full read every two seconds.
     nonisolated(unsafe) private static var unreachable: [CGWindowID: CGRect] = [:]
 
@@ -415,9 +416,10 @@ enum Engine {
     static var stateDate: Date? { modified() }
 
     /// Makes the screen match the state when they differ: hides windows of other stages that
-    /// are showing, shows hidden windows of the current stage, brings a window of the current
-    /// stage that is lost off screen back to the middle, and re-hides hidden windows when the
-    /// screens change. This catches a window that was missed when its stage was switched (an
+    /// are showing, including hidden ones macOS put back on screen (it gathers windows onto the
+    /// main display when displays sleep or go), shows hidden windows of the current stage, brings
+    /// a window of the current stage that is lost off screen back to the middle, and re-hides
+    /// hidden windows when the screens change. This catches a window that was missed when its stage was switched (an
     /// app that did not answer), the stages of a desktop seen for the first time, and Stage
     /// Manager being turned off while StageKeeper runs. A cheap read of the window server
     /// decides whether the full read is needed.
@@ -443,7 +445,7 @@ enum Engine {
                     guard let frame = server[id]?.frame else { return false }
                     if let then = skipped[id], Screens.sameFrame(then, frame) { return false }
                     let showing = Screens.visibleFraction(of: frame) >= 0.1
-                    return index == desktop.current ? desktop.isHidden(id) || !showing : !desktop.isHidden(id) && showing
+                    return index == desktop.current ? desktop.isHidden(id) || !showing : showing
                 }
             }
             guard wrong || (screensChanged && !desktop.hidden.isEmpty) else { return }
@@ -463,7 +465,9 @@ enum Engine {
                     let showing = Screens.visibleFraction(of: window.frame) >= 0.1
                     if index != desktop.current {
                         if desktop.isHidden(id) {
-                            if screensChanged { moves.append((window.element, CGRect(origin: corner, size: window.frame.size))) }
+                            if screensChanged || showing { moves.append((window.element, CGRect(origin: corner, size: window.frame.size))) }
+                            // A window that will not leave the screen is not tried again until it moves.
+                            if showing { missed[id] = window.frame }
                         } else if showing {
                             planHide(id, in: &desktop, windows: snapshot.windows, moves: &moves)
                         }

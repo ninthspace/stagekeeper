@@ -25,41 +25,34 @@ struct Pin: Codable, Equatable {
 enum Pins {
     static func load() -> [Pin] { AgentState.load().pins ?? [] }
 
-    private static func save(_ pins: [Pin]) {
-        var state = AgentState.load()
-        state.pins = pins
-        state.write()
-    }
-
     /// Pinned windows on the desktop showing now, as live window IDs. A pin from an earlier boot
     /// is matched by app and title and updated to this boot's window ID. A pin whose window has
-    /// closed is dropped.
+    /// closed is dropped. The bookmarks are read and written in one `AgentState.update`, so a
+    /// bookmark added or loaded meanwhile is not written over.
     static func resolve(_ snapshot: Snapshot) -> [CGWindowID] {
         let desktop = Desktops.current().key
-        var pins = load()
-        guard !pins.isEmpty else { return [] }
         var ids: [CGWindowID] = []
-        var changed = false
-        pins = pins.compactMap { pin in
-            guard pin.desktop == desktop else { return pin }
-            if System.sameBoot(pin.bootTime), let live = snapshot.windows[pin.windowID], live.bundleID == pin.bundleID {
-                ids.append(live.id)
-                if live.title != pin.title { changed = true; return Pin(window: live, desktop: desktop) }
+        try? AgentState.update { state in
+            ids = []
+            guard let pins = state.pins, !pins.isEmpty else { return }
+            state.pins = pins.compactMap { pin in
+                guard pin.desktop == desktop else { return pin }
+                if System.sameBoot(pin.bootTime), let live = snapshot.windows[pin.windowID], live.bundleID == pin.bundleID {
+                    ids.append(live.id)
+                    if live.title != pin.title { return Pin(window: live, desktop: desktop) }
+                    return pin
+                }
+                if let live = snapshot.windows.values.first(where: { $0.bundleID == pin.bundleID && $0.title == pin.title && !ids.contains($0.id) }) {
+                    ids.append(live.id)
+                    return Pin(window: live, desktop: desktop)
+                }
+                if System.sameBoot(pin.bootTime) {
+                    Log.write("Removed the bookmark from the closed \(pin.appName) window \"\(pin.title)\".")
+                    return nil
+                }
                 return pin
             }
-            if let live = snapshot.windows.values.first(where: { $0.bundleID == pin.bundleID && $0.title == pin.title && !ids.contains($0.id) }) {
-                ids.append(live.id)
-                changed = true
-                return Pin(window: live, desktop: desktop)
-            }
-            if System.sameBoot(pin.bootTime) {
-                changed = true
-                Log.write("Removed the bookmark from the closed \(pin.appName) window \"\(pin.title)\".")
-                return nil
-            }
-            return pin
         }
-        if changed { save(pins) }
         return ids
     }
 
@@ -68,23 +61,33 @@ enum Pins {
     }
 
     static func pin(_ window: LiveWindow) {
-        var pins = load().filter { !($0.windowID == window.id && System.sameBoot($0.bootTime)) }
-        pins.append(Pin(window: window, desktop: Desktops.current().key))
-        save(pins)
+        let desktop = Desktops.current().key
+        try? AgentState.update { state in
+            var pins = (state.pins ?? []).filter { !($0.windowID == window.id && System.sameBoot($0.bootTime)) }
+            pins.append(Pin(window: window, desktop: desktop))
+            state.pins = pins
+        }
         Log.write("Bookmarked the \(window.appName) window \"\(window.title)\".")
     }
 
     static func unpin(_ id: CGWindowID) {
-        let pins = load()
-        save(pins.filter { !($0.windowID == id && System.sameBoot($0.bootTime)) })
-        if let pin = pins.first(where: { $0.windowID == id }) { Log.write("Removed the bookmark from the \(pin.appName) window \"\(pin.title)\".") }
+        var removed: Pin?
+        try? AgentState.update { state in
+            let pins = state.pins ?? []
+            removed = pins.first { $0.windowID == id }
+            state.pins = pins.filter { !($0.windowID == id && System.sameBoot($0.bootTime)) }
+        }
+        if let pin = removed { Log.write("Removed the bookmark from the \(pin.appName) window \"\(pin.title)\".") }
     }
 
     static func unpin(at index: Int) {
-        var pins = load()
-        guard pins.indices.contains(index) else { return }
-        let pin = pins.remove(at: index)
-        save(pins)
-        Log.write("Removed the bookmark from the \(pin.appName) window \"\(pin.title)\".")
+        var removed: Pin?
+        try? AgentState.update { state in
+            var pins = state.pins ?? []
+            guard pins.indices.contains(index) else { return }
+            removed = pins.remove(at: index)
+            state.pins = pins
+        }
+        if let pin = removed { Log.write("Removed the bookmark from the \(pin.appName) window \"\(pin.title)\".") }
     }
 }

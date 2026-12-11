@@ -6,7 +6,7 @@ struct SavedRect: Codable, Equatable {
     var cgRect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 }
 
-struct SavedWindow: Codable {
+struct SavedWindow: Codable, Equatable {
     var bundleID: String
     var appName: String
     var title: String
@@ -15,7 +15,7 @@ struct SavedWindow: Codable {
     var windowID: UInt32?
 }
 
-struct SavedStage: Codable {
+struct SavedStage: Codable, Equatable {
     /// Stable identity, kept across saves while the stage keeps its label or colour.
     /// Used by the Dock apps, which survive a rename.
     var id: UUID?
@@ -24,13 +24,28 @@ struct SavedStage: Codable {
     var color: String?
     var current: Bool
     var windows: [SavedWindow]
+    /// True for a stage kept only for its label or colour, with no open windows: restoring and
+    /// loading match no window to it and open no app for it. Written only when true.
+    var closed: Bool? = nil
+
+    enum CodingKeys: String, CodingKey { case id, label, color, current, windows, closed }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(id, forKey: .id)
+        try c.encodeIfPresent(label, forKey: .label)
+        try c.encodeIfPresent(color, forKey: .color)
+        try c.encode(current, forKey: .current)
+        try c.encode(windows, forKey: .windows)
+        if closed == true { try c.encode(true, forKey: .closed) }
+    }
 
     /// A stage the user has named or coloured; only these carry over between saves.
     var isIdentified: Bool { label != nil || color != nil }
 }
 
 /// One desktop's saved stages, current first.
-struct Layout: Codable {
+struct Layout: Codable, Equatable {
     var version = 1
     var savedAt: Date
     var bootTime: Date?
@@ -39,35 +54,54 @@ struct Layout: Codable {
     var desktop: String? = nil
 }
 
+/// Where StageKeeper keeps its files. The three roots are task-local, so a test sets them to
+/// temporary directories with `$root.withValue(dir) { … }` and nothing it runs touches the
+/// user's folders. Folders are created on first use.
 enum Paths {
-    static let directory: URL = {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/StageKeeper", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    private static let home = FileManager.default.homeDirectoryForCurrentUser
+    @TaskLocal static var root: URL = home.appendingPathComponent("Library/Application Support/StageKeeper", isDirectory: true)
+    @TaskLocal static var dockAppsRoot: URL = home.appendingPathComponent("Applications/StageKeeper Stages", isDirectory: true)
+    @TaskLocal static var logFile: URL = home.appendingPathComponent("Library/Logs/StageKeeper.log")
+
+    private static let createdLock = NSLock()
+    nonisolated(unsafe) private static var created: Set<String> = []
+
+    /// `url`, after creating it as a folder the first time it is asked for.
+    static func folder(_ url: URL) -> URL {
+        createdLock.lock(); defer { createdLock.unlock() }
+        if created.insert(url.path).inserted {
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
         return url
-    }()
+    }
+
+    /// The root folder, created on first use.
+    static var directory: URL { folder(root) }
     /// One layout file per desktop, named after the desktop's key.
-    static let desktops: URL = {
-        let url = directory.appendingPathComponent("Desktops", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }()
+    static var desktops: URL { folder(directory.appendingPathComponent("Desktops", isDirectory: true)) }
     static func layout(for desktop: String) -> URL { desktops.appendingPathComponent("\(desktop).json") }
+    /// The desktop's last **Save Layout**, which Restore rebuilds from.
+    static func manualLayout(for desktop: String) -> URL { desktops.appendingPathComponent("\(desktop).saved.json") }
+    /// The manual save before the last one.
     static func previousLayout(for desktop: String) -> URL { desktops.appendingPathComponent("\(desktop).previous.json") }
     /// The layout file of the desktop showing now.
     static var layout: URL { layout(for: Desktops.current().key) }
     /// Before per-desktop layouts there was one file; it becomes the main desktop's layout.
-    static let legacyLayout = directory.appendingPathComponent("layout.json")
-    static let legacyPreviousLayout = directory.appendingPathComponent("layout.previous.json")
-    static let state = directory.appendingPathComponent("state.json")
-    static let wallpapers: URL = {
-        let url = directory.appendingPathComponent("Wallpapers", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }()
-    static let dockApps = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Applications/StageKeeper Stages", isDirectory: true)
-    static let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/StageKeeper.log")
+    static var legacyLayout: URL { root.appendingPathComponent("layout.json") }
+    static var legacyPreviousLayout: URL { root.appendingPathComponent("layout.previous.json") }
+    static var state: URL { directory.appendingPathComponent("state.json") }
+    /// Named layouts, one file each.
+    static var layouts: URL { folder(directory.appendingPathComponent("Layouts", isDirectory: true)) }
+    static var pendingLoads: URL { directory.appendingPathComponent("pending-loads.json") }
+    static var wallpapers: URL { folder(directory.appendingPathComponent("Wallpapers", isDirectory: true)) }
+    static var engine: URL { directory.appendingPathComponent("engine.json") }
+    static var recent: URL { directory.appendingPathComponent("recent.json") }
+    static var stages: URL { directory.appendingPathComponent(StagesFile.fileName) }
+    static var dockApps: URL { dockAppsRoot }
+    static var log: URL {
+        _ = folder(logFile.deletingLastPathComponent())
+        return logFile
+    }
 }
 
 enum System {
@@ -130,29 +164,121 @@ enum LayoutStore {
         return layout
     }
 
-    /// Every desktop's layout, including desktops that no longer exist.
+    /// Every desktop's working layout, including desktops that no longer exist.
     static func loadAll() -> [Layout] {
         migrateLegacy()
-        let files = (try? FileManager.default.contentsOfDirectory(at: Paths.desktops, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { $0.pathExtension == "json" && !$0.lastPathComponent.hasSuffix(".previous.json") }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .compactMap { load($0.deletingPathExtension().lastPathComponent) }
+        return workingFiles().compactMap { load($0.deletingPathExtension().lastPathComponent) }
     }
 
-    /// Writes to the layout's own desktop, or to the desktop showing now when it has none.
-    static func write(_ layout: Layout, keepPrevious: Bool) throws {
-        let desktop = layout.desktop ?? Desktops.current().key
-        let url = Paths.layout(for: desktop)
-        if keepPrevious, FileManager.default.fileExists(atPath: url.path) {
-            let previous = Paths.previousLayout(for: desktop)
-            try? FileManager.default.removeItem(at: previous)
-            try? FileManager.default.copyItem(at: url, to: previous)
+    /// Each desktop's `<desktop>.json`, leaving out its manual and previous saves.
+    private static func workingFiles() -> [URL] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: Paths.desktops, includingPropertiesForKeys: nil)) ?? []
+        return files.filter {
+            $0.pathExtension == "json" && !$0.lastPathComponent.hasSuffix(".previous.json")
+                && !$0.lastPathComponent.hasSuffix(".saved.json")
         }
-        try encoder.encode(layout).write(to: url, options: .atomic)
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// The desktop's last **Save Layout**, which Restore rebuilds from.
+    static func loadManual(_ desktop: String) throws -> Layout {
+        let url = Paths.manualLayout(for: desktop)
+        guard let data = try? Data(contentsOf: url) else {
+            throw StageError.other("No manual save at \(url.path). Use Save Layout first.")
+        }
+        var layout = try decoder.decode(Layout.self, from: data)
+        layout.desktop = desktop
+        return layout
+    }
+
+    /// What a write changes. A working write replaces `<desktop>.json` only; a manual write also
+    /// makes it the desktop's manual save, keeping the manual save before it as the previous one.
+    enum WriteKind { case working, manual }
+
+    static func writeKind(automatic: Bool) -> WriteKind { automatic ? .working : .manual }
+
+    /// Writes to the layout's own desktop, or to the desktop showing now when it has none.
+    static func write(_ layout: Layout, kind: WriteKind) throws {
+        let desktop = layout.desktop ?? Desktops.current().key
+        let data = try encoder.encode(layout)
+        if kind == .manual {
+            let manual = Paths.manualLayout(for: desktop)
+            if let old = try? Data(contentsOf: manual) {
+                try AtomicFile.write(old, to: Paths.previousLayout(for: desktop))
+            }
+            try AtomicFile.write(data, to: manual)
+        }
+        try AtomicFile.write(data, to: Paths.layout(for: desktop))
         Engine.adopt(layout)
     }
 
-    private static func migrateLegacy() {
+    /// Replaces a desktop's working file with `layout`, leaving its manual save and the engine
+    /// state alone: a load writes desktops that are not showing, whose engine state the pending
+    /// load sets up when they show.
+    static func replaceWorking(_ layout: Layout, desktop: String) throws {
+        var layout = layout
+        layout.desktop = nil
+        try AtomicFile.write(try encoder.encode(layout), to: Paths.layout(for: desktop))
+    }
+
+    /// The write the 01-01 tests make: `keepPrevious` is a manual write.
+    static func write(_ layout: Layout, keepPrevious: Bool) throws {
+        try write(layout, kind: keepPrevious ? .manual : .working)
+    }
+
+    /// A change to a stage's identity, which the manual save takes too so Restore does not bring
+    /// back a stage you removed or a label or colour you changed.
+    enum IdentityChange {
+        case label(UUID, String?)
+        case colour(UUID, String?)
+        case forget(UUID)
+        case delete(UUID)
+    }
+
+    /// `layout` with `change` applied to the stage with the change's ID. An ID the layout does
+    /// not hold changes nothing.
+    static func applyingIdentity(_ change: IdentityChange, to layout: Layout) -> Layout {
+        var layout = layout
+        switch change {
+        case .label(let id, let label):
+            for i in layout.stages.indices where layout.stages[i].id == id { layout.stages[i].label = label }
+        case .colour(let id, let hex):
+            for i in layout.stages.indices where layout.stages[i].id == id { layout.stages[i].color = hex }
+        case .forget(let id), .delete(let id):
+            layout.stages.removeAll { $0.id == id }
+        }
+        return layout
+    }
+
+    /// Applies identity changes to a desktop's manual save, leaving its previous save as it is.
+    /// A desktop with no manual save, or whose manual save the changes leave as it was, is not written.
+    static func applyToManual(_ changes: [IdentityChange], desktop: String) throws {
+        guard let manual = try? loadManual(desktop) else { return }
+        let changed = changes.reduce(manual) { applyingIdentity($1, to: $0) }
+        guard changed != manual else { return }
+        try AtomicFile.write(try encoder.encode(changed), to: Paths.manualLayout(for: desktop))
+    }
+
+    /// Once, at the menu-bar app's first start after manual saves arrived: gives each desktop that
+    /// has a working layout and no manual save a copy of the one as the other, so Restore keeps
+    /// working. Records in `state.json` that it has run.
+    static func migrateManualSaves() {
+        guard AgentState.load().manualSavesMigrated != true else { return }
+        for url in workingFiles() {
+            let desktop = url.deletingPathExtension().lastPathComponent
+            let manual = Paths.manualLayout(for: desktop)
+            guard !FileManager.default.fileExists(atPath: manual.path), let data = try? Data(contentsOf: url) else { continue }
+            do {
+                try AtomicFile.write(data, to: manual)
+                Log.write("Copied \(desktop).json to \(desktop).saved.json for Restore.")
+            } catch {
+                Log.write("Could not copy \(desktop).json to \(desktop).saved.json: \(error)")
+            }
+        }
+        try? AgentState.update { $0.manualSavesMigrated = true }
+    }
+
+    static func migrateLegacy() {
         let fm = FileManager.default
         guard fm.fileExists(atPath: Paths.legacyLayout.path), !fm.fileExists(atPath: Paths.layout(for: "main").path) else { return }
         try? fm.moveItem(at: Paths.legacyLayout, to: Paths.layout(for: "main"))
@@ -165,13 +291,14 @@ enum LayoutStore {
 /// Pass 1: same window ID (only within the boot the layout was saved in).
 /// Pass 2: same app and same title.
 /// Pass 3 (when `loose`): same app, any remaining window, in on-screen order.
+/// A closed stage gets no window in any pass.
 enum Matcher {
     static func match(_ layout: Layout, _ snapshot: Snapshot, loose: Bool) -> [[CGWindowID?]] {
         var result = layout.stages.map { Array<CGWindowID?>(repeating: nil, count: $0.windows.count) }
         var used = Set<CGWindowID>()
 
         if System.sameBoot(layout.bootTime) {
-            for (s, stage) in layout.stages.enumerated() {
+            for (s, stage) in layout.stages.enumerated() where stage.closed != true {
                 for (w, saved) in stage.windows.enumerated() {
                     guard let raw = saved.windowID, let live = snapshot.windows[CGWindowID(raw)],
                           live.bundleID == saved.bundleID, !used.contains(live.id) else { continue }
@@ -182,7 +309,7 @@ enum Matcher {
         }
 
         func pass(_ accepts: (SavedWindow, LiveWindow) -> Bool) {
-            for (s, stage) in layout.stages.enumerated() {
+            for (s, stage) in layout.stages.enumerated() where stage.closed != true {
                 for (w, saved) in stage.windows.enumerated() where result[s][w] == nil {
                     if let id = snapshot.order.first(where: { !used.contains($0) && accepts(saved, snapshot.windows[$0]!) }) {
                         result[s][w] = id
@@ -207,13 +334,17 @@ enum Matcher {
 }
 
 enum Actions {
-    /// Captures every stage, carrying labels, colours and IDs over from the previous save.
+    /// Captures every stage, carrying labels, colours and IDs over from the previous save. An
+    /// automatic save writes the working layout only; **Save Layout** also writes the manual save.
     @discardableResult
-    static func save() throws -> Layout {
+    /// `byTimer` marks the menu-bar app's automatic save, the only one logged as automatic;
+    /// `snapshot` is a window read already taken for this save.
+    static func save(automatic: Bool, snapshot taken: Snapshot? = nil, byTimer: Bool = false) throws -> Layout {
         let desktop = Desktops.current().key
-        let snapshot = try Snapshot.take()
+        let snapshot = try taken ?? Snapshot.take()
         let previous = LayoutStore.load(desktop)
         let indices = Matcher.savedIndices(previous, snapshot)
+        let hidden = Engine.hiddenFrames()
         let stages = snapshot.stages.enumerated().compactMap { index, stage -> SavedStage? in
             let old = indices[index].flatMap { previous?.stages[$0] }
             let ids = stage.windowIDs
@@ -226,39 +357,103 @@ enum Actions {
                 windows: ids.map { id in
                     let w = snapshot.windows[id]!
                     return SavedWindow(bundleID: w.bundleID, appName: w.appName, title: w.title,
-                                       frame: SavedRect(w.frame), windowID: w.id)
+                                       frame: SavedRect(savedFrame(of: id, live: w.frame, hidden: hidden)), windowID: w.id)
                 }
             )
         }
-        // Labelled stages with no open windows here are kept, so their label, colour, shortcut and
-        // Dock app survive until you forget them or give the name to another stage.
-        let kept = (previous?.stages ?? []).enumerated()
-            .filter { $0.element.label != nil && !indices.contains($0.offset) }
+        let matched = matchedWithWindows(snapshot.stages, savedIndices: indices)
+        let kept = keptStages(previous: previous?.stages ?? [], matched: matched)
+        let layout = Layout(savedAt: Date(), bootTime: System.bootTime, stages: stages + kept, desktop: desktop)
+        try LayoutStore.write(layout, kind: LayoutStore.writeKind(automatic: automatic))
+        Log.write("Saved \(byTimer ? "automatically: " : "")\(stages.count) stages, \(snapshot.windows.count) windows.")
+        if !automatic { AutoSaver.shared.noteSaved(desktop: desktop) }
+        return layout
+    }
+
+    /// The frame to save for a window: a hidden window sits in the hiding corner, so its frame is
+    /// the one it goes back to, from the engine's hidden map; any other window's is its live frame.
+    static func savedFrame(of id: CGWindowID, live: CGRect, hidden: [CGWindowID: CGRect]) -> CGRect {
+        hidden[id] ?? live
+    }
+
+    /// The previous save's stages to keep although no live stage with windows is them: those with
+    /// a label or a colour, so it survives until you forget the stage or give the name to another.
+    /// `matched` holds the indices in `previous` of stages matched to a live stage with windows.
+    /// Each kept stage is closed, not current, and has no window IDs: any of its window IDs now
+    /// belong to other stages, and would give it their windows.
+    static func keptStages(previous: [SavedStage], matched: Set<Int>) -> [SavedStage] {
+        previous.enumerated()
+            .filter { $0.element.isIdentified && !matched.contains($0.offset) }
             .map { entry -> SavedStage in
                 var stage = entry.element
                 stage.current = false
-                // A labelled stage with no stage of its own has no open windows: any of its
-                // window IDs now belong to other stages, and would give it their windows.
+                stage.closed = true
                 stage.windows = stage.windows.map { var w = $0; w.windowID = nil; return w }
                 return stage
             }
-        let layout = Layout(savedAt: Date(), bootTime: System.bootTime, stages: stages + kept, desktop: desktop)
-        try LayoutStore.write(layout, keepPrevious: true)
-        Log.write("Saved \(stages.count) stages, \(snapshot.windows.count) windows.")
-        return layout
+    }
+
+    /// The indices of saved stages that a live stage with windows is. A saved stage matched to a
+    /// live stage with no windows counts as unmatched, so `keptStages` keeps it closed.
+    /// `savedIndices` is `Matcher.savedIndices`, one entry per live stage.
+    static func matchedWithWindows(_ live: [LiveStage], savedIndices: [Int?]) -> Set<Int> {
+        Set(zip(live, savedIndices).compactMap { stage, index in stage.windowIDs.isEmpty ? nil : index })
+    }
+
+    /// The closed stages kept for a label or a colour, each with its menu title: its label, or
+    /// else its windows' apps.
+    static func emptyStages(_ layouts: [Layout]) -> [(stage: SavedStage, title: String)] {
+        layouts.flatMap(\.stages)
+            .filter { $0.closed == true && $0.isIdentified }
+            .map { ($0, emptyTitle($0)) }
+    }
+
+    /// A stage's name when none of its windows are open: its label, or else its windows' apps
+    /// in order, each once ("Mail, Safari"), or "Stage" when it records none.
+    static func emptyTitle(_ stage: SavedStage) -> String {
+        if let label = stage.label { return label }
+        var seen = Set<String>()
+        let apps = stage.windows.map(\.appName).filter { !$0.isEmpty && seen.insert($0).inserted }
+        return apps.isEmpty ? "Stage" : apps.joined(separator: ", ")
+    }
+
+    /// The stages after a window moved out of its stage: a stage left with no windows is dropped
+    /// unless it has a label or colour, when it is kept closed. The target stage is kept as it is.
+    static func keepingAfterMove(_ stages: [SavedStage], target: UUID?) -> [SavedStage] {
+        stages.compactMap { stage in
+            guard stage.windows.isEmpty, stage.id != target else { return stage }
+            guard stage.isIdentified else { return nil }
+            var kept = stage
+            kept.closed = true
+            kept.current = false
+            return kept
+        }
+    }
+
+    /// `stage` holding only `window`: a stage with an open window is never closed.
+    static func filling(_ stage: SavedStage, with window: SavedWindow) -> SavedStage {
+        var stage = stage
+        stage.windows = [window]
+        stage.closed = nil
+        return stage
     }
 
     /// Saves, then changes the current stage with `change`, then rewrites the layout and Dock apps.
     private static func editCurrent(_ change: (inout SavedStage) -> Void) throws -> SavedStage {
-        var layout = try save()
+        var layout = try save(automatic: true)
         guard let index = layout.stages.firstIndex(where: \.current) else {
             throw StageError.other("There is no current stage with windows.")
         }
         if layout.stages[index].id == nil { layout.stages[index].id = UUID() }
         change(&layout.stages[index])
-        try LayoutStore.write(layout, keepPrevious: false)
+        try LayoutStore.write(layout, kind: .working)
+        if let desktop = layout.desktop { AutoSaver.shared.noteSaved(desktop: desktop) }
+        let stage = layout.stages[index]
+        if let id = stage.id, let desktop = layout.desktop {
+            try LayoutStore.applyToManual([.label(id, stage.label), .colour(id, stage.color)], desktop: desktop)
+        }
         DockApps.sync()
-        return layout.stages[index]
+        return stage
     }
 
     /// Saves, then sets (or clears, when empty) the label of the current stage.
@@ -269,7 +464,7 @@ enum Actions {
         // how a window becomes a labelled stage that had no open windows.
         func named(_ stage: SavedStage) -> Bool { !stage.current && stage.label?.caseInsensitiveCompare(trimmed) == .orderedSame }
         if !trimmed.isEmpty, LayoutStore.load()?.stages.contains(where: named) == true {
-            var layout = try save()
+            var layout = try save(automatic: true)
             guard let here = layout.stages.firstIndex(where: \.current) else {
                 throw StageError.other("There is no current stage with windows.")
             }
@@ -279,9 +474,16 @@ enum Actions {
                 layout.stages[here].id = takenID
                 layout.stages[here].color = layout.stages[here].color ?? layout.stages[there].color
                 layout.stages[here].label = layout.stages[there].label
+                let colour = layout.stages[here].color
                 layout.stages.remove(at: there)
                 if let previousID, previousID != takenID { DockApps.remove(previousID) }
-                try LayoutStore.write(layout, keepPrevious: false)
+                try LayoutStore.write(layout, kind: .working)
+                if let desktop = layout.desktop { AutoSaver.shared.noteSaved(desktop: desktop) }
+                // In the manual save the label stays with its stage; this stage's old identity goes.
+                var changes: [LayoutStore.IdentityChange] = []
+                if let takenID { changes.append(.colour(takenID, colour)) }
+                if let previousID, previousID != takenID { changes += [.label(previousID, nil), .colour(previousID, nil)] }
+                if let desktop = layout.desktop { try LayoutStore.applyToManual(changes, desktop: desktop) }
                 DockApps.sync()
                 Log.write("Moved the \"\(trimmed)\" label to the current stage.")
                 return
@@ -316,14 +518,20 @@ enum Actions {
         }
     }
 
-    /// Removes a saved stage, with its label, colour and Dock app, from its desktop's layout.
+    /// Removes a saved stage, with its label, colour and Dock app, from its desktop's layout and
+    /// its manual save.
     static func forget(_ id: UUID) throws {
+        try remove(id, as: .forget(id))
+    }
+
+    private static func remove(_ id: UUID, as change: LayoutStore.IdentityChange) throws {
         guard let found = locate(id) else { throw StageError.other("That stage is no longer saved.") }
         var layout = found.layout
         let index = found.index
         let label = layout.stages[index].label ?? "stage"
         layout.stages.remove(at: index)
-        try LayoutStore.write(layout, keepPrevious: true)
+        try LayoutStore.write(layout, kind: .working)
+        if let desktop = layout.desktop { try LayoutStore.applyToManual([change], desktop: desktop) }
         DockApps.remove(id)
         Log.write("Forgot the \"\(label)\" stage.")
     }
@@ -335,10 +543,10 @@ enum Actions {
         let key = found.layout.desktop ?? Desktops.current().key
         let label = found.layout.stages[found.index].label ?? "stage"
         try Engine.dissolve(savedID: id, on: key)
-        try forget(id)
+        try remove(id, as: .delete(id))
         Settings.update { $0.stageShortcuts?[id.uuidString] = nil }
         // Save this desktop again so its current stage holds the windows it was given.
-        if key == Desktops.current().key { _ = try? save() }
+        if key == Desktops.current().key { _ = try? save(automatic: true) }
         Log.write("Deleted the \"\(label)\" stage; its windows joined the current stage.")
     }
 
@@ -494,8 +702,8 @@ enum Actions {
         Log.write("Moved the \(window.appName) window \"\(window.title)\" to a new stage and switched to it.")
     }
 
-    /// Moves a window of the current stage (the front one when `chosen` is nil) into a labelled
-    /// stage that has no open windows: the window becomes a stage of its own, and the saved stage
+    /// Moves a window of the current stage (the front one when `chosen` is nil) into a stage
+    /// with a label or colour that has no open windows: the window becomes a stage of its own, and the saved stage
     /// is pointed at it so its label, colour and shortcut follow.
     static func moveWindow(_ chosen: CGWindowID?, toEmptyStage id: UUID) throws {
         guard let found = locate(id), found.layout.desktop == nil || found.layout.desktop == Desktops.current().key else {
@@ -506,11 +714,11 @@ enum Actions {
               let window = snapshot.windows[front] else {
             throw StageError.other("The current stage has no window to move.")
         }
-        let label = found.layout.stages[found.index].label ?? "that stage"
+        let label = emptyTitle(found.layout.stages[found.index])
         let alone = snapshot.current.count == 1
         // A fresh save gives a layout of this boot: `Engine.adopt` ignores one from an earlier
         // boot, whose window IDs macOS has since reused, and the stage would stay unlabelled.
-        var layout = try save()
+        var layout = try save(automatic: true)
         guard let target = layout.stages.firstIndex(where: { $0.id == id }) else {
             throw StageError.other("That stage is no longer in the saved layout.")
         }
@@ -521,11 +729,10 @@ enum Actions {
             layout.stages[index].windows.removeAll { $0.windowID == window.id }
             if alone { layout.stages[index].current = false }
         }
-        layout.stages[target].windows = [saved]
+        layout.stages[target] = filling(layout.stages[target], with: saved)
         layout.stages[target].current = alone
-        let targetID = layout.stages[target].id
-        layout.stages.removeAll { $0.windows.isEmpty && $0.label == nil && $0.id != targetID }
-        try LayoutStore.write(layout, keepPrevious: false)
+        layout.stages = keepingAfterMove(layout.stages, target: layout.stages[target].id)
+        try LayoutStore.write(layout, kind: .working)
         Log.write("Moved the \(window.appName) window into the empty \"\(label)\" stage.")
     }
 
@@ -562,7 +769,7 @@ enum FocusHistory {
     private static let lock = NSLock()
 
     private struct Recent: Codable { var boot: Date?; var windows: [String: Date] }
-    private static var path: URL { Paths.directory.appendingPathComponent("recent.json") }
+    private static var path: URL { Paths.recent }
 
     /// Kept on disk so the order of stages by use survives a restart of StageKeeper. Window IDs
     /// last until the Mac restarts.

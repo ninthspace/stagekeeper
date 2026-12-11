@@ -173,7 +173,7 @@ final class RadialMenu {
 
     func save() {
         close()
-        do { try Actions.save(); hooks.notify("Layout saved.") } catch { hooks.notify("\(error)") }
+        do { try Actions.save(automatic: false); hooks.notify("Layout saved.") } catch { hooks.notify("\(error)") }
     }
 }
 

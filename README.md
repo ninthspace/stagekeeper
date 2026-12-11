@@ -42,11 +42,11 @@ StageKeeper updates itself from the checkout it was installed from. `install.sh`
 
 ### Saving and restarting
 
-**Save Layout** saves the stages of the desktop you are on, with their labels and colours. Labelling or colouring a stage also saves. Within one boot the stages are kept as they are; the save is for after a restart.
+**Save Layout** saves the stages of the desktop you are on, with their labels and colours, as that desktop's checkpoint: **Restore Layout** goes back to it. Labelling or colouring a stage also saves the working layout, and the new label or colour is copied into the checkpoint, as is forgetting or deleting a stage. Within one boot the stages are kept as they are; the save is for after a restart.
 
 After a restart StageKeeper rebuilds each desktop's stages from its last save the first time it reads that desktop, matching windows by app and title. Windows that appear later join the current stage.
 
-**Restore Layout** (or `stagekeeper restore`) rebuilds this desktop's stages from its last save: it opens saved apps that are not running, waits up to 90 seconds for their windows, matches them to the saved ones by app and title, and puts each window back in its saved stage at its saved position and size. Windows not in the save stay together in the stages they were in.
+**Restore Layout** (or `stagekeeper restore`) rebuilds this desktop's stages from its last **Save Layout**: it opens saved apps that are not running, waits up to 90 seconds for their windows, matches them to the saved ones by app and title, and puts each window back in its saved stage at its saved position and size. Windows not in the save stay together in the stages they were in. When the menu-bar app is running, `stagekeeper restore` asks it to do the restore.
 
 ## Radial menu
 
@@ -132,7 +132,7 @@ stagekeeper switch <label|n>    Switch to a labelled stage by label or shortcut 
 stagekeeper reveal              Put every hidden window back on screen.
 stagekeeper update [--check]    Install the newest version from the checkout (--check only reports it).
 stagekeeper version             Show the installed version and the checkout it came from.
-stagekeeper restore [--wait N]  Open saved apps and rebuild this desktop's stages from the save.
+stagekeeper restore [--wait N]  Open saved apps and rebuild this desktop's stages from the last Save Layout.
 stagekeeper agent               Run the menu-bar item.
 ```
 
@@ -140,7 +140,7 @@ stagekeeper agent               Run the menu-bar item.
 
 All in `~/Library/Application Support/StageKeeper/` unless noted:
 
-- `Desktops/`: the saved layout of each desktop, named after the desktop's ID (`main.json` for the first), with the previous save in `<name>.previous.json`.
+- `Desktops/`: the layout of each desktop, named after the desktop's ID (`main.json` for the first). `<name>.saved.json` is the last **Save Layout**, which Restore uses, and `<name>.previous.json` the one before it.
 - `engine.json`: StageKeeper's stages: each desktop's stages, the current one, and the frames of hidden windows. Thrown away after a restart, when the stages are rebuilt from the saved layouts. A file that cannot be read is kept as `engine.unreadable.json`.
 - `settings.json`: palette and shortcuts.
 - `state.json`: bookmarks and your own wallpaper for each screen and desktop.

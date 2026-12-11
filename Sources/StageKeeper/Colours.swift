@@ -69,7 +69,9 @@ enum Wallpaper {
         let applied = "\(desktop)|\(hex ?? "none")"
         if lastApplied == applied { return }
         lastApplied = applied
-        var state = AgentState.load()
+        let originals = AgentState.load().originalWallpapers ?? [:]
+        // The user's own wallpapers found on screen now, recorded in one locked update at the end.
+        var found: [String: String] = [:]
         let workspace = NSWorkspace.shared
         for screen in NSScreen.screens {
             let screenID = screenKey(screen)
@@ -77,7 +79,7 @@ enum Wallpaper {
             let current = workspace.desktopImageURL(for: screen)
             let currentIsOurs = current.map(isOurs) ?? false
             if let hex {
-                if let current, !currentIsOurs { state.originalWallpapers = (state.originalWallpapers ?? [:]).merging([key: current.absoluteString]) { $1 } }
+                if let current, !currentIsOurs { found[key] = current.absoluteString }
                 guard let url = image(for: hex), url != current else { continue }
                 let options: [NSWorkspace.DesktopImageOptionKey: Any] = [
                     .imageScaling: NSImageScaling.scaleAxesIndependently.rawValue,
@@ -86,12 +88,14 @@ enum Wallpaper {
                 ]
                 do { try workspace.setDesktopImageURL(url, for: screen, options: options) }
                 catch { Log.write("Could not set wallpaper: \(error)") }
-            } else if currentIsOurs, let saved = state.originalWallpapers?[key] ?? state.originalWallpapers?[screenID], let url = URL(string: saved) {
+            } else if currentIsOurs, let saved = originals[key] ?? originals[screenID], let url = URL(string: saved) {
                 do { try workspace.setDesktopImageURL(url, for: screen, options: [:]) }
                 catch { Log.write("Could not restore wallpaper \(saved): \(error)") }
             }
         }
-        state.write()
+        if !found.isEmpty {
+            try? AgentState.update { $0.originalWallpapers = ($0.originalWallpapers ?? [:]).merging(found) { $1 } }
+        }
     }
 
     private static func screenKey(_ screen: NSScreen) -> String {

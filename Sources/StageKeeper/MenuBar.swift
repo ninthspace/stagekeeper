@@ -1,10 +1,12 @@
 import AppKit
 
-struct AgentState: Codable {
+struct AgentState: Codable, Equatable {
     /// Windows that come along when StageKeeper switches stage.
     var pins: [Pin]?
     /// The user's own wallpaper per screen, put back on stages without a colour.
     var originalWallpapers: [String: String]?
+    /// `LayoutStore.migrateManualSaves` has run.
+    var manualSavesMigrated: Bool?
 
     static func load() -> AgentState {
         guard let data = try? Data(contentsOf: Paths.state) else { return AgentState() }
@@ -14,7 +16,22 @@ struct AgentState: Codable {
 
     func write() {
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601
-        try? e.encode(self).write(to: Paths.state, options: .atomic)
+        if let data = try? e.encode(self) { try? AtomicFile.write(data, to: Paths.state) }
+    }
+
+    private static let lock = NSLock()
+
+    /// Reads `state.json`, applies `change` and writes the result, holding one lock from the
+    /// read to the write, so two changes to different fields both land. A change that leaves the
+    /// state as it was writes nothing.
+    static func update(_ change: (inout AgentState) throws -> Void) throws {
+        lock.lock(); defer { lock.unlock() }
+        let before = load()
+        var state = before
+        try change(&state)
+        guard state != before else { return }
+        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601
+        try AtomicFile.write(try e.encode(state), to: Paths.state)
     }
 }
 
@@ -54,8 +71,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.reloadSettingsIfChanged()
             self?.refreshTitleIfChanged()
             self?.writeStages()
+            self?.autoSaveTick()
         }
         startUpdateChecks()
 
@@ -91,9 +110,15 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Links from the Dock apps: stagekeeper://switch/<stage id>.
+    /// Links from the Dock apps (stagekeeper://switch/<stage id>), the settings link, and
+    /// `stagekeeper restore` (stagekeeper://restore, with an optional `wait` in seconds).
     func application(_ application: NSApplication, open urls: [URL]) {
         if urls.contains(where: { $0.scheme == "stagekeeper" && $0.host == "settings" }) { showSettings() }
+        if let url = urls.first(where: { $0.scheme == "stagekeeper" && $0.host == "restore" }) {
+            let wait = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first { $0.name == "wait" }?.value.flatMap(Double.init)
+            restore(waitSeconds: wait)
+        }
         for url in urls where url.scheme == "stagekeeper" && url.host == "switch" {
             guard let id = UUID(uuidString: url.lastPathComponent) else { continue }
             perform { try Actions.switchTo(id: id) }
@@ -105,6 +130,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func start() {
         started = true
+        LayoutStore.migrateManualSaves()
+        AutoSaver.shared.start()
         revealOnSignals()
         if Engine.active {
             DispatchQueue.global(qos: .userInitiated).async { Engine.reconcile(force: true) }
@@ -125,6 +152,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(sleptOrWoke), name: .init("com.apple.screenIsUnlocked"), object: nil)
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            workspace.addObserver(self, selector: #selector(woke), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(unlocked), name: .init("com.apple.screenIsUnlocked"), object: nil)
         startRadialMenu()
         DockApps.sync()
         refreshTitle()
@@ -170,6 +202,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var trackpadRestart: DispatchWorkItem?
 
     @objc private func desktopChanged() {
+        AutoSaver.shared.record(.desktopSwitch)
         if !Engine.active, Engine.hasHidden { DispatchQueue.global(qos: .userInitiated).async { Engine.revealAll() } }
         appActivated()
     }
@@ -208,6 +241,21 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func sleptOrWoke() { SleepWake.interrupt() }
+    @objc private func woke() { AutoSaver.shared.record(.wake) }
+    @objc private func unlocked() { AutoSaver.shared.record(.unlock) }
+
+    private var autoSaving = false
+
+    /// Every 3 s, off the main thread, one tick at a time and never during a restore: saves each
+    /// showing desktop's working layout once its change has settled (`AutoSave.Decider`).
+    private func autoSaveTick() {
+        guard started, Engine.active, !busy, !autoSaving else { return }
+        autoSaving = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            AutoSaver.shared.tick()
+            DispatchQueue.main.async { self?.autoSaving = false }
+        }
+    }
 
     private static let symbol = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: "StageKeeper")
 
@@ -220,6 +268,19 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var lastRefresh: String?
+    private lazy var settingsDate: Date? = Settings.fileDate
+
+    /// Another process (a load from the command line) replaced `settings.json`: read it again,
+    /// register the shortcuts again and redraw.
+    private func reloadSettingsIfChanged() {
+        let date = Settings.fileDate
+        guard date != settingsDate else { return }
+        settingsDate = date
+        Hotkeys.register(Shortcuts.wanted(fetchActive: !Pins.load().isEmpty))
+        Log.write("settings.json changed; read it again.")
+        lastRefresh = nil
+        refreshTitle()
+    }
 
     /// The periodic refresh. A refresh reads every app's windows through Accessibility, so it
     /// runs only when something it shows may have changed: the windows on screen, the desktop,
@@ -303,9 +364,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch Result(catching: { try Snapshot.take() }) {
         case .success(let snapshot):
             let indices = Matcher.savedIndices(layout, snapshot)
-            missingStages = (layout?.stages ?? []).enumerated()
-                .filter { $0.element.label != nil && $0.element.id != nil && !indices.contains($0.offset) }
-                .map(\.element)
+            // Labelled stages no live stage is, and the closed stages kept for a label or colour.
+            let unmatched = (layout?.stages ?? []).enumerated()
+                .filter { $0.element.label != nil && $0.element.id != nil && $0.element.closed != true && !indices.contains($0.offset) }
+                .map { ($0.element, $0.element.label!) }
+            missingStages = unmatched + Actions.emptyStages(layout.map { [$0] } ?? []).filter { $0.stage.id != nil }
             for (index, stage) in snapshot.stages.enumerated() {
                 let saved = indices[index].flatMap { layout?.stages[$0] }
                 let apps = appNames(stage, snapshot)
@@ -331,17 +394,17 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             missingStages = []
             menu.addItem(withTitle: "\(error)", action: nil, keyEquivalent: "")
         }
-        // Labelled stages on this desktop whose windows are not open here (closed, or moved to
-        // another desktop). Choosing one offers to forget it.
-        for stage in missingStages {
-            let entry = NSMenuItem(title: "\(stage.label!) (no open windows)", action: #selector(forgetStage(_:)), keyEquivalent: "")
+        // Stages on this desktop with a label or colour whose windows are not open here (closed,
+        // or moved to another desktop). Choosing one offers to forget it.
+        for (stage, title) in missingStages {
+            let entry = NSMenuItem(title: "\(title) (no open windows)", action: #selector(forgetStage(_:)), keyEquivalent: "")
             entry.target = self
             entry.representedObject = stage.id!.uuidString
             entry.toolTip = "None of this stage's windows are open on this desktop. Choose to forget it."
             entry.show(shortcuts[stage.id!])
             if let colour = stage.color { entry.image = Palette.dot(colour) }
             menu.addItem(entry)
-            let move = NSMenuItem(title: "\(stage.label!) (no open windows)", action: #selector(moveToEmptyStage(_:)), keyEquivalent: "")
+            let move = NSMenuItem(title: "\(title) (no open windows)", action: #selector(moveToEmptyStage(_:)), keyEquivalent: "")
             move.target = self
             move.representedObject = stage.id!.uuidString
             if let colour = stage.color { move.image = Palette.dot(colour) }
@@ -463,13 +526,13 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private var missingStages: [SavedStage] = []
+    private var missingStages: [(stage: SavedStage, title: String)] = []
 
     @objc private func forgetStage(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let id = UUID(uuidString: raw),
-              let (layout, index) = Actions.locate(id), let label = layout.stages[index].label else { return }
+              let (layout, index) = Actions.locate(id) else { return }
         let alert = NSAlert()
-        alert.messageText = "Forget \(label)?"
+        alert.messageText = "Forget \(Actions.emptyTitle(layout.stages[index]))?"
         alert.informativeText = "None of its windows are open on this desktop. Forgetting it removes its label, colour, shortcut and Dock app. Your windows are not affected."
         alert.addButton(withTitle: "Forget")
         alert.addButton(withTitle: "Cancel")
@@ -531,18 +594,31 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func saveLayout() {
-        do { try Actions.save(); notify("Layout saved.") } catch { notify("\(error)") }
+        do { try Actions.save(automatic: false); notify("Layout saved.") } catch { notify("\(error)") }
     }
 
     @objc private func restoreLayout() { restore() }
 
-    private func restore() {
+    private func restore(waitSeconds: Double? = nil) {
         guard !busy else { return }
         busy = true
         item.button?.title = " Restoring…"
+        runRestore(desktop: Desktops.current(), waitSeconds: waitSeconds)
+    }
+
+    /// Starts once an automatic save already under way has finished; `busy` stops new ones.
+    private func runRestore(desktop: Desktop, waitSeconds: Double?) {
+        if autoSaving {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.runRestore(desktop: desktop, waitSeconds: waitSeconds) }
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             let message: String
-            do { message = try Restorer().run().summary } catch { message = "\(error)" }
+            var restorer = Restorer()
+            if let waitSeconds { restorer.waitSeconds = waitSeconds }
+            do {
+                message = try restorer.run(layout: LayoutStore.loadManual(desktop.key), desktop: desktop).summary
+            } catch { message = "\(error)" }
             DispatchQueue.main.async {
                 self.busy = false
                 self.refreshTitle()

@@ -28,7 +28,7 @@ enum Engine {
 
     /// One stage: its windows, and the saved stage (label, colour, shortcut) it is. A stage keeps
     /// its saved stage when windows come and go; a new stage has none.
-    struct Stage: Codable {
+    struct Stage: Codable, Equatable {
         var windows: [CGWindowID]
         var savedID: UUID?
     }
@@ -87,15 +87,18 @@ enum Engine {
     private typealias Move = (element: AXUIElement, frame: CGRect)
 
     private static let lock = NSRecursiveLock()
-    private static var path: URL { Paths.directory.appendingPathComponent("engine.json") }
+    private static var path: URL { Paths.engine }
 
     // MARK: State on disk
 
-    /// The state as last read or written, and the file's modification date then. The command-line
-    /// tool writes the same file, so a newer file is read again.
+    /// The state as last read or written, the file it came from, and the file's modification date
+    /// then. The command-line tool writes the same file, so a newer file is read again; a
+    /// different file (another root) is never answered from the cache.
     nonisolated(unsafe) private static var cache: State?
     nonisolated(unsafe) private static var cacheDate: Date?
+    nonisolated(unsafe) private static var cachePath: String?
     nonisolated(unsafe) private static var written: Data?
+    nonisolated(unsafe) private static var writtenPath: String?
 
     private static func modified() -> Date? {
         (try? FileManager.default.attributesOfItem(atPath: path.path))?[.modificationDate] as? Date
@@ -103,13 +106,15 @@ enum Engine {
 
     private static func load() -> State {
         let date = modified()
-        if let cache, date == cacheDate { return cache }
+        let file = path.path
+        if let cache, cachePath == file, date == cacheDate { return cache }
         var state = State(boot: System.bootTime)
         if let data = try? Data(contentsOf: path) {
             do {
                 let decoded = try JSONDecoder().decode(State.self, from: data)
                 if System.sameBoot(decoded.boot) { state = decoded }
                 written = data
+                writtenPath = file
             } catch {
                 // Keep the file rather than lose the frames of hidden windows.
                 let backup = Paths.directory.appendingPathComponent("engine.unreadable.json")
@@ -120,17 +125,21 @@ enum Engine {
         }
         cache = state
         cacheDate = date
+        cachePath = file
         return state
     }
 
     /// Writes the state when it differs from what is on disk.
     private static func write(_ state: State) {
+        let file = path.path
         cache = state
+        cachePath = file
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(state), data != written else { return }
+        guard let data = try? encoder.encode(state), data != written || writtenPath != file else { return }
         try? data.write(to: path, options: .atomic)
         written = data
+        writtenPath = file
         cacheDate = modified()
     }
 
@@ -150,8 +159,13 @@ enum Engine {
     }
 
     private static func read() -> DesktopState? {
+        desktopState(for: Desktops.current().key)
+    }
+
+    /// One desktop's state as the engine holds it, or nil when it has none.
+    static func desktopState(for key: String) -> DesktopState? {
         lock.lock(); defer { lock.unlock() }
-        return load().desktops[Desktops.current().key]
+        return load().desktops[key]
     }
 
     /// The first state for a desktop: the stages of the last save. Window IDs are used only within the boot they were saved in, since macOS
@@ -176,41 +190,21 @@ enum Engine {
         return desktop
     }
 
-    /// Replaces this desktop's stages with the saved ones in `layout`, using `matched` (each saved
-    /// stage's windows matched to live ones). Windows not in the save stay together as they were.
-    /// The saved stage that was current becomes current, and windows go back to their saved
-    /// frames: shown ones now, hidden ones when their stage next shows.
-    static func rebuild(_ layout: Layout, matched: [[CGWindowID?]], snapshot: Snapshot) {
-        var frames: [CGWindowID: CGRect] = [:]
-        edit(seedingFrom: snapshot.windows, order: snapshot.order) { desktop in
-            let placed = Set(matched.joined().compactMap { $0 })
-            var stages: [Stage] = []
-            var current: Int?
-            for (s, saved) in layout.stages.enumerated() where s < matched.count {
-                let ids = matched[s].compactMap { $0 }
-                guard !ids.isEmpty else { continue }
-                if saved.current { current = stages.count }
-                stages.append(Stage(windows: ids, savedID: saved.isIdentified ? saved.id : nil))
-                for (w, id) in matched[s].enumerated() where w < saved.windows.count {
-                    if let id { frames[id] = saved.windows[w].frame.cgRect }
-                }
-            }
-            let claimed = Set(stages.compactMap(\.savedID))
-            for old in desktop.stages {
-                let rest = old.windows.filter { !placed.contains($0) }
-                guard !rest.isEmpty else { continue }
-                stages.append(Stage(windows: rest, savedID: old.savedID.flatMap { claimed.contains($0) ? nil : $0 }))
-            }
-            desktop.stages = stages
-            desktop.current = min(current ?? 0, max(stages.count - 1, 0))
+    /// Replaces this desktop's stages with the plan's, as they are. Empty stages (closed ones) go
+    /// at the next read. Windows go back to their saved frames: shown ones now, hidden ones when
+    /// their stage next shows.
+    static func rebuild(_ plan: RestorePlan, snapshot: Snapshot) {
+        edit { desktop in
+            desktop.stages = plan.stages
+            desktop.current = plan.current
         }
         reconcile(force: true)
         var shown: Set<CGWindowID> = []
         edit { desktop in
             if desktop.stages.indices.contains(desktop.current) { shown = Set(desktop.stages[desktop.current].windows) }
-            for (id, frame) in frames where desktop.isHidden(id) { desktop.hidden[String(id)] = SavedRect(frame) }
+            for (id, frame) in plan.frames where desktop.isHidden(id) { desktop.hidden[String(id)] = SavedRect(frame) }
         }
-        for (id, frame) in frames where shown.contains(id) {
+        for (id, frame) in plan.frames where shown.contains(id) {
             if let window = snapshot.windows[id] { AX.setFrame(window.element, frame) }
         }
         Log.write("Rebuilt this desktop's stages from the save.")
@@ -364,7 +358,9 @@ enum Engine {
         if !settling { lastFocused = id }
         lock.unlock()
         guard changed, !settling else { return }
-        if inOtherStage(id) {
+        if joinTabsOfShownWindow(id) {
+            Log.write("The focused \(app.localizedName ?? "") window is a tab of a window in this stage; it joins this stage.")
+        } else if inOtherStage(id) {
             Log.write("The focused \(app.localizedName ?? "") window is in another stage; switching to it.")
             try? activate(stageWith: id, focus: id)
         } else if let owner = owner(ofHidden: id) {
@@ -393,8 +389,54 @@ enum Engine {
     /// "the current stage" acts on the stage you are looking at. Called before the radial menu
     /// reads the stages and before a window is moved; not while settling.
     static func matchFocus() {
-        guard active, !settling, let (_, id) = AX.focusedWindow(), inOtherStage(id) else { return }
+        guard active, !settling, let (_, id) = AX.focusedWindow(), !joinTabsOfShownWindow(id), inOtherStage(id) else { return }
         try? activate(stageWith: id, focus: id)
+    }
+
+    /// Moves `focused` into the current stage, with the other tabs of its window, when it is a tab
+    /// of a window showing in that stage. Returns whether it did.
+    private static func joinTabsOfShownWindow(_ focused: CGWindowID) -> Bool {
+        let server = Snapshot.serverWindows()
+        return edit { desktop -> Bool in
+            let tabs = tabsJoiningCurrent(focused, in: desktop, server: server)
+            guard !tabs.isEmpty else { return false }
+            for i in desktop.stages.indices { desktop.stages[i].windows.removeAll(where: tabs.contains) }
+            desktop.stages[desktop.current].windows += tabs
+            for id in tabs { desktop.hidden[String(id)] = nil }
+            return true
+        }
+    }
+
+    /// The windows to bring into the current stage when `focused`, in another stage, is a tab of a
+    /// window showing in the current one. Ghostty and Finder make each tab a window of its own and
+    /// Accessibility lists only the selected tab, so a background tab can end up recorded in
+    /// another stage; selecting it would then switch stages. A window of the same app at the same
+    /// frame as a shown window of the current stage is such a tab, and so is every other window of
+    /// that app at that frame in another stage. A hidden window sits in the hiding corner, so it
+    /// never matches a shown one. Pure.
+    static func tabsJoiningCurrent(_ focused: CGWindowID, in desktop: DesktopState,
+                                   server: [CGWindowID: Snapshot.ServerWindow]) -> [CGWindowID] {
+        guard let index = desktop.stageIndex(of: focused), index != desktop.current,
+              desktop.stages.indices.contains(desktop.current), let window = server[focused] else { return [] }
+        func sameWindow(_ id: CGWindowID) -> Bool {
+            guard let other = server[id] else { return false }
+            return other.pid == window.pid && Screens.sameFrame(other.frame, window.frame)
+        }
+        guard desktop.stages[desktop.current].windows.contains(where: { $0 != focused && !desktop.isHidden($0) && sameWindow($0) })
+        else { return [] }
+        return desktop.stages.indices.filter { $0 != desktop.current }.flatMap { desktop.stages[$0].windows.filter(sameWindow) }
+    }
+
+    /// The background tabs of `id`'s window among `stage`'s windows: windows Accessibility does not
+    /// list (`listed`), of the same app, at the same frame. Another window of the same app in the
+    /// stage is not one, nor are its tabs. Pure.
+    static func backgroundTabs(of id: CGWindowID, in stage: [CGWindowID], listed: Set<CGWindowID>,
+                               server: [CGWindowID: Snapshot.ServerWindow]) -> [CGWindowID] {
+        guard let window = server[id] else { return [] }
+        return stage.filter { other in
+            guard other != id, !listed.contains(other), let tab = server[other] else { return false }
+            return tab.pid == window.pid && Screens.sameFrame(tab.frame, window.frame)
+        }
     }
 
     private static func inOtherStage(_ id: CGWindowID) -> Bool {
@@ -409,8 +451,16 @@ enum Engine {
     /// not list them (a tab group's background tabs, some apps' windows on another desktop), or
     /// they are hidden windows that may not leave the screen, so they look out of step to the
     /// cheap check every time. Skipped by the cheap check until
-    /// their frame changes, so they do not cause a full read every two seconds.
+    /// their frame changes, so they do not cause a full read every two seconds. Forgotten on
+    /// every sleep, wake, unlock and display change: a read made then can miss windows that are
+    /// reachable a moment later, and a window macOS gathered onto the main display stays still,
+    /// so it would otherwise never be tried again.
     nonisolated(unsafe) private static var unreachable: [CGWindowID: CGRect] = [:]
+
+    /// Clears `unreachable`, so the next check tries every window again.
+    static func retryUnreachable() {
+        lock.lock(); unreachable = [:]; lock.unlock()
+    }
 
     /// The modification date of the engine state, which changes whenever the stages do.
     static var stateDate: Date? { modified() }
@@ -425,9 +475,11 @@ enum Engine {
     /// decides whether the full read is needed.
     ///
     /// Not while settling or while the focused window is in another stage: `follow` is about
-    /// to switch to it, and hiding it would undo what you did.
+    /// to switch to it, and hiding it would undo what you did. Not while the screen is locked:
+    /// the active desktop is then the login window's, so the read finds none of the stages'
+    /// windows and would mark them all unreachable.
     static func reconcile(force: Bool = false) {
-        guard active, force || !settling else { return }
+        guard active, force || !settling, !SleepWake.locked else { return }
         if !force, let desktop = read(), let (_, id) = AX.focusedWindow(),
            let index = desktop.stageIndex(of: id), index != desktop.current { return }
         let screens = NSScreen.screens.map(\.frame)
@@ -599,7 +651,7 @@ enum Engine {
     /// Moves windows into the stage holding `target` (or into a new stage when `target` is nil),
     /// hiding them when that stage is not showing. A stage left empty goes. Background tabs of a
     /// moved window go with it: Accessibility lists only a tab group's selected tab, so they are
-    /// the stage's unlisted windows of the same app.
+    /// the stage's unlisted windows of the same app at the moved window's frame.
     static func move(_ ids: [CGWindowID], toStageWith target: CGWindowID?, snapshot given: Snapshot? = nil) throws {
         changed()
         defer { changed() }
@@ -609,8 +661,10 @@ enum Engine {
         edit { desktop in
             var moving = ids
             for id in ids {
-                guard let pid = snapshot.windows[id]?.pid, let source = desktop.stageIndex(of: id) else { continue }
-                moving += desktop.stages[source].windows.filter { snapshot.windows[$0] == nil && server[$0]?.pid == pid && !moving.contains($0) }
+                guard let source = desktop.stageIndex(of: id) else { continue }
+                let listed = Set(snapshot.windows.keys)
+                moving += backgroundTabs(of: id, in: desktop.stages[source].windows, listed: listed, server: server)
+                    .filter { !moving.contains($0) }
             }
             let currentWindows = desktop.stages[desktop.current].windows
             for i in desktop.stages.indices { desktop.stages[i].windows.removeAll { moving.contains($0) } }

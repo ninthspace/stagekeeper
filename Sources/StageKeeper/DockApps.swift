@@ -6,9 +6,13 @@ import AppKit
 enum DockApps {
     private static let idKey = "StageKeeperStageID"
     private static let colourKey = "StageKeeperColor"
+    /// One change to the apps folder at a time: `NSWorkspace.setIcon` goes through the Carbon
+    /// resource manager, which crashes when two threads call it at once.
+    private static let lock = NSLock()
 
     /// Creates, renames and updates the apps for the labelled stages on every desktop.
     static func sync() {
+        lock.lock(); defer { lock.unlock() }
         let fm = FileManager.default
         try? fm.createDirectory(at: Paths.dockApps, withIntermediateDirectories: true)
         let existing = installed()
@@ -28,8 +32,24 @@ enum DockApps {
         }
     }
 
+    /// Deletes every app whose stage ID is not in `keeping`. Run before `sync` after a load, so a
+    /// stage the loaded layout labels anew gets its own app instead of taking over the bundle of
+    /// a stage that had the same label.
+    static func prune(keeping: Set<UUID>) {
+        lock.lock(); defer { lock.unlock() }
+        for (id, url) in installed() where !keeping.contains(id) {
+            do {
+                try FileManager.default.removeItem(at: url)
+                Log.write("Removed \(url.lastPathComponent), whose stage is in no layout.")
+            } catch {
+                Log.write("Could not remove \(url.lastPathComponent): \(error)")
+            }
+        }
+    }
+
     /// Deletes the app for a stage whose label was removed.
     static func remove(_ id: UUID) {
+        lock.lock(); defer { lock.unlock() }
         guard let url = installed()[id] else { return }
         try? FileManager.default.removeItem(at: url)
         Log.write("Removed \(url.lastPathComponent).")

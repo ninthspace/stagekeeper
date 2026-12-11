@@ -4,21 +4,30 @@ let usage = """
 StageKeeper — window stages for macOS, with Stage Manager off.
 
 Usage:
-  stagekeeper save              Save every stage on this desktop (labels are kept).
-  stagekeeper restore [--wait N] Open saved apps and rebuild the stages (waits up to N s, default 90, for windows).
+  stagekeeper save              Save every stage on this desktop (labels are kept); Restore goes back to it.
+  stagekeeper restore [--wait N] Open saved apps and rebuild the stages from the last save (waits up to N s,
+                                default 90, for windows). The menu-bar app does it when it is running.
   stagekeeper list              Show this desktop's stages and their labels.
   stagekeeper list --json       Print stages.json (labelled stages, current stage) with agentRunning, for other tools.
   stagekeeper label "<name>"    Label the current stage ("" removes the label).
   stagekeeper colour <colour>   Colour the current stage: a name (\(Palette.colours.map(\.name).joined(separator: ", "))),
                                 #RRGGBB, or none.
   stagekeeper switch <label|n>  Switch to a labelled stage by label or shortcut number (asks the menu-bar app).
+  stagekeeper layout save "<name>" [--replace]
+                                Save every desktop's stages, the settings and the bookmarks under a name
+                                (--replace overwrites a layout of that name).
+  stagekeeper layout list       Show the saved layouts, and any layout file that cannot be read.
+  stagekeeper layout delete "<name>"
+                                Delete a saved layout.
   stagekeeper agent             Run the menu-bar item.
+  stagekeeper help              Show this text. With no command, StageKeeper runs the menu-bar item.
   stagekeeper reveal            Put back every window StageKeeper hid.
   stagekeeper update [--check]  Install the newest version from the checkout StageKeeper was built from
                                 (--check only says whether there is one).
   stagekeeper version           Show the installed version and the checkout it came from.
 
 Layouts:     \(Paths.desktops.path) (one file per desktop)
+Named:       \(Paths.layouts.path)
 Log:         \(Paths.log.path)
 """
 
@@ -39,14 +48,29 @@ let command = args.first ?? "agent"
 
 switch command {
 case "save":
-    runCLI { try Actions.save() }
+    runCLI { try Actions.save(automatic: false) }
 case "restore":
     var restorer = Restorer()
-    if let i = args.firstIndex(of: "--wait"), i + 1 < args.count, let n = Double(args[i + 1]) { restorer.waitSeconds = n }
-    runCLI { _ = try restorer.run() }
+    var wait: Double?
+    if let i = args.firstIndex(of: "--wait"), i + 1 < args.count, let n = Double(args[i + 1]) { wait = n }
+    let agentRunning = NSRunningApplication.runningApplications(withBundleIdentifier: "local.stagekeeper")
+        .contains { $0.processIdentifier != getpid() && !$0.isTerminated }
+    if agentRunning {
+        // The menu-bar app restores, so its automatic save is held off while the restore waits.
+        var url = "stagekeeper://restore"
+        if let wait { url += "?wait=\(wait)" }
+        NSWorkspace.shared.open(URL(string: url)!)
+        print("The menu-bar app is restoring the layout.")
+        exit(0)
+    }
+    if let wait { restorer.waitSeconds = wait }
+    runCLI {
+        let desktop = Desktops.current()
+        _ = try restorer.run(layout: LayoutStore.loadManual(desktop.key), desktop: desktop)
+    }
 case "list":
     if args.contains("--json") {
-        let result = ListJSON.render(stateFile: Paths.directory.appendingPathComponent(StagesFile.fileName)) {
+        let result = ListJSON.render(stateFile: Paths.stages) {
             AgentCheck.isAgent(pid: $0, ownPid: getpid())
         }
         print(result.output)
@@ -74,6 +98,28 @@ case "switch":
         }
         // The menu-bar app does the switch, so only it needs Accessibility permission.
         NSWorkspace.shared.open(URL(string: "stagekeeper://switch/\(id.uuidString)")!)
+    }
+case "layout":
+    let rest = Array(args.dropFirst())
+    let words = rest.dropFirst().filter { $0 != "--replace" }.joined(separator: " ")
+    switch rest.first {
+    case "save" where !words.isEmpty:
+        // `saveNamed` logs "Saved the layout …", which the command line echoes.
+        runCLI {
+            do { try Actions.saveNamed(words, replace: rest.contains("--replace")) } catch NamedLayoutError.exists(let name) {
+                throw StageError.other("\(NamedLayoutError.exists(name)) Add --replace to overwrite it.")
+            }
+        }
+    case "list":
+        runCLI { print(try Actions.describeNamed()) }
+    case "delete" where !words.isEmpty:
+        runCLI {
+            try NamedLayoutStore.delete(words)
+            print("Deleted the layout \"\(words)\".")
+        }
+    default:
+        print(usage)
+        exit(2)
     }
 case "reveal":
     runCLI { Engine.revealAll() }

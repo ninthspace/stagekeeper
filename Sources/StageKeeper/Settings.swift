@@ -90,7 +90,7 @@ struct Shortcut: Codable, Hashable {
 
 /// What the Settings window changes, kept in `settings.json` beside the layouts. Anything not
 /// set keeps its default.
-struct Settings: Codable {
+struct Settings: Codable, Equatable {
     struct PaletteColour: Codable, Hashable {
         var name: String
         var hex: String
@@ -109,22 +109,51 @@ struct Settings: Codable {
     /// ⌃⌥1–9; `Shortcut.none` gives it none.
     var stageShortcuts: [String: Shortcut]?
 
-    nonisolated(unsafe) private static var cached: Settings?
+    /// The settings as last read or written, by the file they belong to, with its modification
+    /// date then. Reading under another root never returns this one's, and a file another process
+    /// replaced (a load from the command line) is read again.
+    nonisolated(unsafe) private static var cached: [String: (date: Date?, value: Settings)] = [:]
+    private static let lock = NSRecursiveLock()
+
+    /// Called on every read of `settings.json`, for tests that count reads.
+    @TaskLocal static var onRead: (@Sendable () -> Void)?
+
+    /// The modification date of `settings.json`, or nil when there is none.
+    static var fileDate: Date? {
+        (try? FileManager.default.attributesOfItem(atPath: Paths.settings.path))?[.modificationDate] as? Date
+    }
 
     static var current: Settings {
-        if let cached { return cached }
-        let loaded = (try? Data(contentsOf: Paths.settings)).flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? Settings()
-        cached = loaded
+        lock.lock(); defer { lock.unlock() }
+        let url = Paths.settings
+        let date = fileDate
+        if let entry = cached[url.path], entry.date == date { return entry.value }
+        onRead?()
+        let loaded = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? Settings()
+        cached[url.path] = (date, loaded)
         return loaded
     }
 
     static func update(_ change: (inout Settings) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        let url = Paths.settings
         var settings = current
         change(&settings)
-        cached = settings
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(settings).write(to: Paths.settings, options: .atomic)
+        if let data = try? encoder.encode(settings) { try? AtomicFile.write(data, to: url) }
+        // The date of the file just written, so the next read does not read it again.
+        cached[url.path] = (fileDate, settings)
+    }
+
+    /// Replaces `settings.json` with `settings`, throwing when the write fails.
+    static func replace(with settings: Settings) throws {
+        lock.lock(); defer { lock.unlock() }
+        let url = Paths.settings
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try AtomicFile.write(try encoder.encode(settings), to: url)
+        cached[url.path] = (fileDate, settings)
     }
 }
 
@@ -229,7 +258,11 @@ extension Actions {
         let old = layout.stages[found.index].label ?? ""
         guard old != trimmed else { return }
         layout.stages[found.index].label = trimmed
-        try LayoutStore.write(layout, keepPrevious: false)
+        try LayoutStore.write(layout, kind: .working)
+        if let desktop = layout.desktop {
+            AutoSaver.shared.noteSaved(desktop: desktop)
+            try LayoutStore.applyToManual([.label(id, trimmed)], desktop: desktop)
+        }
         DockApps.sync()
         Log.write("Renamed the \"\(old)\" stage \"\(trimmed)\".")
     }
@@ -239,7 +272,11 @@ extension Actions {
         guard let found = locate(id) else { throw StageError.other("That stage is no longer saved.") }
         var layout = found.layout
         layout.stages[found.index].color = hex
-        try LayoutStore.write(layout, keepPrevious: false)
+        try LayoutStore.write(layout, kind: .working)
+        if let desktop = layout.desktop {
+            AutoSaver.shared.noteSaved(desktop: desktop)
+            try LayoutStore.applyToManual([.colour(id, hex)], desktop: desktop)
+        }
         DockApps.sync()
     }
 }

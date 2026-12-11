@@ -60,7 +60,7 @@ struct StagesFile: Codable, Equatable {
         guard let data = try? encoder.encode(file) else { return false }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
+            try AtomicFile.write(data, to: url)
             return true
         } catch {
             return false

@@ -32,7 +32,7 @@ enum Updater {
         }
     }
 
-    static let log = Paths.directory.appendingPathComponent("update.log")
+    static var log: URL { Paths.directory.appendingPathComponent("update.log") }
 
     /// The Info.plist of the installed app. Bundle.main can't be used: the CLI runs through a link
     /// in ~/.local/bin.
@@ -104,7 +104,7 @@ enum Updater {
         throw Failure.git("Could not start the install: \(String(cString: strerror(errno)))")
     }
 
-    static let status = Paths.directory.appendingPathComponent("update.status")
+    static var status: URL { Paths.directory.appendingPathComponent("update.status") }
     private static let jobLabel = "local.stagekeeper.update"
 
     /// From the menu-bar app: runs the install as its own launchd job, so it outlives the app,

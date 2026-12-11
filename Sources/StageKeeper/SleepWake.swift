@@ -78,10 +78,17 @@ enum SleepWake {
 
     static func interrupt() {
         lock.lock(); keeper.interrupt(at: Date()); lock.unlock()
+        Engine.retryUnreachable()
+    }
+
+    /// Whether windows may still be put back after the displays changed.
+    static var waiting: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return keeper.waiting
     }
 
     /// Whether the login window covers the screen.
-    private static var locked: Bool {
+    static var locked: Bool {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         return (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
     }

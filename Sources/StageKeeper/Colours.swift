@@ -20,6 +20,9 @@ enum Palette {
         ("Graphite", "#5A5D66"),
     ]
 
+    /// `defaults` as `settings.json` would hold them.
+    static var defaultColours: [Settings.PaletteColour] { defaults.map { .init(name: $0.name, hex: $0.hex) } }
+
     /// Accepts a palette name or "#RRGGBB"; returns the normalised hex, or nil if neither.
     static func resolve(_ value: String) -> String? {
         if let named = colours.first(where: { $0.name.caseInsensitiveCompare(value) == .orderedSame }) {

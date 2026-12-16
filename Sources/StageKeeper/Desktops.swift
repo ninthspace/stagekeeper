@@ -78,6 +78,13 @@ enum Desktops {
         return Set(displays.compactMap { ($0["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? NSNumber }.map(\.intValue))
     }
 
+    /// Whether `desktop` is on a display. True when the private calls are unavailable.
+    static func isShowing(_ desktop: Desktop) -> Bool { isShowing(desktop, in: showing()) }
+
+    static func isShowing(_ desktop: Desktop, in showing: Set<Int>) -> Bool {
+        showing.isEmpty || showing.contains(desktop.spaceID)
+    }
+
     /// The desktop showing now, or "main" when the private calls are unavailable.
     static func current() -> Desktop {
         if let acting { return acting }

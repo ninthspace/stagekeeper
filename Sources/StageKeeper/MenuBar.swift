@@ -7,6 +7,17 @@ struct AgentState: Codable, Equatable {
     var originalWallpapers: [String: String]?
     /// `LayoutStore.migrateManualSaves` has run.
     var manualSavesMigrated: Bool?
+    /// The last named layout or backup loaded.
+    var lastLoaded: LastLoaded?
+
+    struct LastLoaded: Codable, Equatable {
+        var name: String
+        /// The layouts the load gave the desktops it replaced, by desktop key. A desktop whose
+        /// pending load is cancelled is taken out.
+        var desktops: [String: Layout]
+        /// The bookmarks the load set.
+        var bookmarks: [Pin]?
+    }
 
     static func load() -> AgentState {
         guard let data = try? Data(contentsOf: Paths.state) else { return AgentState() }
@@ -40,7 +51,15 @@ struct AgentState: Codable, Equatable {
 /// open. Restores the saved layout once per boot when it starts.
 final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
+    /// A restore, a load or a pending load is running. Main thread only.
     private var busy = false
+    /// What the menu says while `busy`.
+    private var busyTitle = "Restoring…"
+    /// The wait of the load under way, and what it has found while it waits. Main thread only.
+    private var wait: (control: WaitControl, name: String, progress: WaitControl.Progress?)?
+    /// The menu's lines while `busy`, changed in place while the menu is open.
+    private var busyLine: NSMenuItem?
+    private var stopLine: NSMenuItem?
     private var timer: Timer?
     private var followTimer: Timer?
     private var following = false
@@ -74,6 +93,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.reloadSettingsIfChanged()
             self?.refreshTitleIfChanged()
             self?.writeStages()
+            self?.applyPendingLoad()
             self?.autoSaveTick()
         }
         startUpdateChecks()
@@ -110,8 +130,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Links from the Dock apps (stagekeeper://switch/<stage id>), the settings link, and
-    /// `stagekeeper restore` (stagekeeper://restore, with an optional `wait` in seconds).
+    /// Links from the Dock apps (stagekeeper://switch/<stage id>), the settings link,
+    /// `stagekeeper restore` (stagekeeper://restore, with an optional `wait` in seconds) and
+    /// `stagekeeper layout load` (`LoadURL`).
     func application(_ application: NSApplication, open urls: [URL]) {
         if urls.contains(where: { $0.scheme == "stagekeeper" && $0.host == "settings" }) { showSettings() }
         if let url = urls.first(where: { $0.scheme == "stagekeeper" && $0.host == "restore" }) {
@@ -119,6 +140,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 .first { $0.name == "wait" }?.value.flatMap(Double.init)
             restore(waitSeconds: wait)
         }
+        if let request = urls.lazy.compactMap(LoadURL.parse).first { load(request) }
         for url in urls where url.scheme == "stagekeeper" && url.host == "switch" {
             guard let id = UUID(uuidString: url.lastPathComponent) else { continue }
             perform { try Actions.switchTo(id: id) }
@@ -160,6 +182,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startRadialMenu()
         DockApps.sync()
         refreshTitle()
+        if let request = loadWhenStarted { loadWhenStarted = nil; load(request) }
+        applyPendingLoad()
     }
 
     /// Opens the radial menu on a four-finger trackpad click or tap.
@@ -168,6 +192,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             perform: { [weak self] body in self?.perform(body) },
             notify: { [weak self] message in self?.notify(message) },
             labelCurrent: { [weak self] in self?.labelCurrent() },
+            load: { [weak self] name in self?.confirmLoad(name) },
             refresh: { [weak self] in self?.refreshTitle() }))
         radial = menu
         FourFingerClick.handler = { [weak menu] point in menu?.toggle(at: point) }
@@ -203,6 +228,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func desktopChanged() {
         AutoSaver.shared.record(.desktopSwitch)
+        pendingFailed = []
+        applyPendingLoad()
         if !Engine.active, Engine.hasHidden { DispatchQueue.global(qos: .userInitiated).async { Engine.revealAll() } }
         appActivated()
     }
@@ -273,11 +300,14 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Another process (a load from the command line) replaced `settings.json`: read it again,
     /// register the shortcuts again and redraw.
     private func reloadSettingsIfChanged() {
-        let date = Settings.fileDate
-        guard date != settingsDate else { return }
-        settingsDate = date
-        Hotkeys.register(Shortcuts.wanted(fetchActive: !Pins.load().isEmpty))
+        guard Settings.fileDate != settingsDate else { return }
         Log.write("settings.json changed; read it again.")
+        reloadSettings()
+    }
+
+    private func reloadSettings() {
+        settingsDate = Settings.fileDate
+        Hotkeys.register(Shortcuts.wanted(fetchActive: !Pins.load().isEmpty))
         lastRefresh = nil
         refreshTitle()
     }
@@ -349,9 +379,13 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         if busy {
-            menu.addItem(withTitle: "Restoring…", action: nil, keyEquivalent: "")
+            busyLine = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
+            stopLine = menu.addItem(withTitle: "Stop Waiting", action: #selector(stopWaiting), keyEquivalent: "")
+            stopLine?.target = self
+            showProgress()
             return
         }
+        (busyLine, stopLine) = (nil, nil)
         let layout = LayoutStore.load()
         let shortcuts = Shortcuts.stages()
         let desktops = Desktops.all()
@@ -482,6 +516,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let saved = DateFormatter.localizedString(from: layout.savedAt, dateStyle: .medium, timeStyle: .short)
             menu.addItem(withTitle: "Saved \(saved)", action: nil, keyEquivalent: "")
         }
+        let layouts = NSMenuItem(title: "Layouts", action: nil, keyEquivalent: "")
+        layouts.submenu = layoutsMenu(desktops)
+        menu.addItem(layouts)
         add(menu, "Show Layout File", #selector(showFile), "")
         add(menu, "Settings…", #selector(showSettings), ",")
         add(menu, "Show Dock Apps", #selector(showDockApps), "")
@@ -497,6 +534,37 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle: "Version \(installed.version)", action: nil, keyEquivalent: "")
         }
         add(menu, "Quit StageKeeper", #selector(NSApplication.terminate(_:)), "q", target: NSApp)
+    }
+
+    /// The **Layouts** submenu (`LayoutsMenu`): named layouts, which cover every desktop.
+    private func layoutsMenu(_ desktops: [Desktop]) -> NSMenu {
+        let menu = NSMenu()
+        do {
+            let layouts = try NamedLayoutStore.list(), backups = try NamedLayoutStore.backups()
+            let items = LayoutsMenu.items(
+                lastLoaded: LayoutsMenu.lastLoadedLabel(layouts: layouts, backups: backups), layouts: layouts, backups: backups,
+                pending: PendingLoadStore.entries().mapValues(\.name),
+                numbers: Dictionary(desktops.map { ($0.key, $0.number) }, uniquingKeysWith: { a, _ in a }))
+            for (index, item) in items.enumerated() {
+                if index > 0, items[index - 1].section != item.section { menu.addItem(.separator()) }
+                menu.addItem(entry(for: item))
+            }
+        } catch {
+            menu.addItem(withTitle: "\(error)", action: nil, keyEquivalent: "")
+        }
+        return menu
+    }
+
+    private func entry(for item: LayoutsMenu.Item) -> NSMenuItem {
+        let entry = NSMenuItem(title: item.title, action: item.action == nil ? nil : #selector(chooseLayout(_:)), keyEquivalent: "")
+        entry.target = self
+        entry.representedObject = item.action
+        if !item.children.isEmpty {
+            let menu = NSMenu()
+            item.children.forEach { menu.addItem(self.entry(for: $0)) }
+            entry.submenu = menu
+        }
+        return entry
     }
 
     private func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String, target: AnyObject? = nil) {
@@ -530,15 +598,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func forgetStage(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let id = UUID(uuidString: raw),
-              let (layout, index) = Actions.locate(id) else { return }
+              let stage = LayoutStore.load()?.stages.first(where: { $0.id == id }) else { return }
         let alert = NSAlert()
-        alert.messageText = "Forget \(Actions.emptyTitle(layout.stages[index]))?"
+        alert.messageText = "Forget \(Actions.emptyTitle(stage))?"
         alert.informativeText = "None of its windows are open on this desktop. Forgetting it removes its label, colour, shortcut and Dock app. Your windows are not affected."
         alert.addButton(withTitle: "Forget")
         alert.addButton(withTitle: "Cancel")
         alert.window.level = .modalPanel
         NSApp.activate()
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard !busy else { return notify(Self.busyMessage) }
         do { try Actions.forget(id); refreshTitle() } catch { notify("\(error)") }
     }
 
@@ -599,30 +668,201 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func restoreLayout() { restore() }
 
-    private func restore(waitSeconds: Double? = nil) {
-        guard !busy else { return }
-        busy = true
-        item.button?.title = " Restoring…"
-        runRestore(desktop: Desktops.current(), waitSeconds: waitSeconds)
+    @objc private func chooseLayout(_ sender: NSMenuItem) {
+        switch sender.representedObject as? LayoutsMenu.Action {
+        case .saveAs: saveLayoutAs()
+        case .load(let name): confirmLoad(name)
+        case .cancelPending(let desktop): cancelPending(desktop)
+        case nil: break
+        }
     }
 
-    /// Starts once an automatic save already under way has finished; `busy` stops new ones.
-    private func runRestore(desktop: Desktop, waitSeconds: Double?) {
-        if autoSaving {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.runRestore(desktop: desktop, waitSeconds: waitSeconds) }
-            return
+    /// Loads a layout or a backup after asking.
+    private func confirmLoad(_ name: String) {
+        guard alert("Load “\(name)”?", LayoutsMenu.confirmation(for: name), button: "Load", cancel: "Cancel") else { return }
+        load(LoadRequest(name: name))
+    }
+
+    /// Asks for a name until one is saved or the user cancels. A refused name is asked for again,
+    /// with the reason; an existing layout is replaced only after asking.
+    private func saveLayoutAs() {
+        let purpose = "Keeps every desktop's stages, the palette, all shortcuts and the bookmarks, to load later."
+        var text = purpose
+        var name = ""
+        while let typed = ask("Save the layout as", text, value: name) {
+            name = typed
+            text = purpose
+            do {
+                var replace = false
+                do { try NamedLayoutStore.checkSave(name, replace: false) } catch NamedLayoutError.exists(let existing) {
+                    guard alert("Replace “\(existing)”?", "\(LayoutsMenu.refusal(for: NamedLayoutError.exists(existing))) Replacing it cannot be undone.",
+                                button: "Replace", cancel: "Cancel") else { continue }
+                    replace = true
+                }
+                // A load can have started while the questions were open.
+                guard !busy else { return notify(Self.busyMessage) }
+                notify("Saved the layout “\(try Actions.saveNamed(name, replace: replace).name)”.")
+                return
+            } catch NamedLayoutError.invalidName(let refused) {
+                text = LayoutsMenu.refusal(for: NamedLayoutError.invalidName(refused))
+            } catch { return notify("\(error)") }
         }
-        DispatchQueue.global(qos: .userInitiated).async {
+    }
+
+    private func cancelPending(_ desktop: String) {
+        guard !busy else { return notify(Self.busyMessage) }
+        do {
+            try PendingLoadStore.cancel(desktop: desktop)
+            DockApps.matchLayouts()
+            refreshTitle()
+        } catch { notify("\(error)") }
+    }
+
+    private static let busyMessage = "StageKeeper is busy; try again when it has finished"
+
+    private func restore(waitSeconds: Double? = nil) {
+        guard !busy else { return }
+        let desktop = Desktops.current()
+        runBusy("Restoring…") {
             let message: String
             var restorer = Restorer()
             if let waitSeconds { restorer.waitSeconds = waitSeconds }
             do {
-                message = try restorer.run(layout: LayoutStore.loadManual(desktop.key), desktop: desktop).summary
+                message = try restorer.run(layout: LayoutStore.loadManual(desktop.key), desktop: desktop).report.summary
             } catch { message = "\(error)" }
             DispatchQueue.main.async {
                 self.busy = false
                 self.refreshTitle()
                 self.notify(message)
+            }
+        }
+    }
+
+    /// The control of a load's wait for windows, which shows its progress in the menu.
+    private func waitControl(_ name: String) -> WaitControl {
+        let control = WaitControl { progress in
+            DispatchQueue.main.async {
+                self.wait?.progress = progress
+                self.showProgress()
+            }
+        }
+        wait = (control, name, nil)
+        return control
+    }
+
+    private func showProgress() {
+        let line = wait.flatMap { wait in
+            wait.progress.map { LayoutsMenu.progress(name: wait.name, found: $0.found, wanted: $0.wanted) }
+        }
+        busyLine?.title = line ?? (busy ? busyTitle : "Finished")
+        stopLine?.isHidden = line == nil
+    }
+
+    @objc private func stopWaiting() { wait?.control.stop() }
+
+    /// Marks the app busy and runs `body` off the main thread, once an automatic save already
+    /// under way has finished; `busy` stops new ones. `body` clears `busy` when it is done.
+    private func runBusy(_ title: String, _ body: @escaping () -> Void) {
+        busy = true
+        busyTitle = title
+        item.button?.title = " \(title)"
+        showProgress()
+        func start() {
+            if autoSaving {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { start() }
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async(execute: body)
+        }
+        start()
+    }
+
+    // MARK: Loads
+
+    /// A load link that came before the app had started, as when the link itself opened the app.
+    private var loadWhenStarted: LoadRequest?
+
+    /// Loads a named layout (`LoadRunner`) and posts its report.
+    private func load(_ request: LoadRequest) {
+        guard started else {
+            // No menu-bar item yet: the app is still starting. With one, it waits for Accessibility.
+            if item == nil { loadWhenStarted = request } else { notify("StageKeeper needs Accessibility permission to load a layout.") }
+            return
+        }
+        guard !busy else { return notify(Self.busyMessage) }
+        let asked = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let wait = waitControl(request.name)
+        runBusy(LayoutsMenu.busyTitle("Loading", name: request.name)) { [self] in
+            let steps = LoadRunner.steps(for: request, host: .init(
+                begin: {
+                    AutoSaver.shared.block(.load)
+                    DispatchQueue.main.sync { self.busy = true }
+                },
+                writeStages: { current in
+                    DispatchQueue.main.sync {
+                        self.currentStageID = current
+                        self.writeStages()
+                    }
+                },
+                reloadSettings: { DispatchQueue.main.sync { self.reloadSettings() } },
+                post: { report in DispatchQueue.main.async { self.notify(report.summary) } },
+                end: {
+                    AutoSaver.shared.unblock(.load)
+                    DispatchQueue.main.sync { self.endBusy() }
+                },
+                wait: wait))
+            do { try LoadRunner.run(steps: steps) } catch {
+                var message = "Could not finish loading \"\(request.name)\": \(error)"
+                // The backup is written before any file is replaced.
+                if let backup = try? NamedLayoutStore.backups().first, backup.savedAt >= asked {
+                    message += " What was there before is kept in the backup \"\(backup.name)\"."
+                }
+                DispatchQueue.main.async { self.notify(message) }
+            }
+        }
+    }
+
+    private func endBusy() {
+        busy = false
+        wait = nil
+        showProgress()
+        lastRefresh = nil
+        refreshTitle()
+    }
+
+    /// Desktops whose pending load failed since the last desktop switch, so it is not tried again
+    /// every three seconds.
+    private var pendingFailed: Set<String> = []
+
+    /// Sets up the active desktop when a load is waiting for it. Called at start, when a desktop
+    /// becomes active, and every 3 s: focus moving to another display sends no notification, and
+    /// the first call can come while another load is running. Not while the screen is locked,
+    /// when the active desktop is the login window's.
+    private func applyPendingLoad() {
+        guard started, !busy, Engine.active, !SleepWake.locked, let desktop = LoadRunner.activeDesktop() else { return }
+        // Leaving a desktop clears its failure, also when focus moves to another display.
+        pendingFailed.formIntersection([desktop.key])
+        guard !pendingFailed.contains(desktop.key), let name = PendingLoadStore.entry(for: desktop.key)?.name else { return }
+        let wait = waitControl(name)
+        runBusy(LayoutsMenu.busyTitle("Setting up", name: name)) { [self] in
+            let steps = PendingLoadRunner.Steps(
+                begin: { AutoSaver.shared.block(.pendingLoad) },
+                restore: { try Restorer(control: wait).run(layout: $0.layout, desktop: desktop).report },
+                end: { AutoSaver.shared.unblock(.pendingLoad) })
+            let result = Result { try PendingLoadRunner.run(desktop: desktop.key, steps: steps) }
+            DispatchQueue.main.async {
+                if case .failure = result { self.pendingFailed.insert(desktop.key) }
+                self.endBusy()
+                switch result {
+                case .success(let done?):
+                    let report = done.report
+                    self.notify("Set up Desktop \(desktop.number) from the layout “\(done.entry.name)”: " + LoadReport.describe(
+                        full: report.full, partly: report.partly, noWindows: report.noWindows, closed: report.closed,
+                        missing: report.missingWindows))
+                case .success(nil): break
+                case .failure(let error):
+                    self.notify("Could not set up Desktop \(desktop.number) from the layout \"\(name)\": \(error) It is tried again when you next switch to it.")
+                }
             }
         }
     }
@@ -633,21 +873,27 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let labels = Matcher.labels(LayoutStore.load(), snapshot)
             return snapshot.stages.firstIndex { $0.kind == .current }.flatMap { labels[$0] } ?? ""
         }()
+        guard let label = ask("Label the current stage", "Leave empty to remove the label.", value: existing) else { return }
+        guard !busy else { return notify(Self.busyMessage) }
+        do { try Actions.labelCurrent(label); refreshTitle() } catch { notify("\(error)") }
+    }
+
+    /// Asks for a line of text; nil when cancelled.
+    private func ask(_ title: String, _ text: String, value: String) -> String? {
         let alert = NSAlert()
-        alert.messageText = "Label the current stage"
-        alert.informativeText = "Leave empty to remove the label."
+        alert.messageText = title
+        alert.informativeText = text
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-        field.stringValue = existing
+        field.stringValue = value
         alert.accessoryView = field
         alert.layout()
         // A panel above normal window level is not treated as a stage of its own.
         alert.window.level = .modalPanel
         alert.window.initialFirstResponder = field
         NSApp.activate()
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do { try Actions.labelCurrent(field.stringValue); refreshTitle() } catch { notify("\(error)") }
+        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
     }
 
     @objc private func showFile() {
@@ -731,15 +977,15 @@ extension MenuBarController {
 
     private static let restartNote = "Installing pulls the checkout, rebuilds the app and restarts it, which takes about a minute. Hidden windows come back on screen for a moment and are hidden again."
 
-    /// Shows an alert; with `button`, also Later, returning whether `button` was chosen.
+    /// Shows an alert; with `button`, also `cancel`, returning whether `button` was chosen.
     @discardableResult
-    private func alert(_ title: String, _ text: String, button: String? = nil) -> Bool {
+    private func alert(_ title: String, _ text: String, button: String? = nil, cancel: String = "Later") -> Bool {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text
         if let button {
             alert.addButton(withTitle: button)
-            alert.addButton(withTitle: "Later")
+            alert.addButton(withTitle: cancel)
         }
         alert.window.level = .modalPanel
         NSApp.activate()

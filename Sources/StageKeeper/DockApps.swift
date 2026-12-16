@@ -32,6 +32,13 @@ enum DockApps {
         }
     }
 
+    /// Leaves one app for each labelled stage in the working layouts.
+    static func matchLayouts() {
+        let labelled = LayoutStore.loadAll().flatMap(\.stages).filter { $0.label != nil }.compactMap(\.id)
+        prune(keeping: Set(labelled))
+        sync()
+    }
+
     /// Deletes every app whose stage ID is not in `keeping`. Run before `sync` after a load, so a
     /// stage the loaded layout labels anew gets its own app instead of taking over the bundle of
     /// a stage that had the same label.

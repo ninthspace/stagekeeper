@@ -17,6 +17,10 @@ Usage:
                                 Save every desktop's stages, the settings and the bookmarks under a name
                                 (--replace overwrites a layout of that name).
   stagekeeper layout list       Show the saved layouts, and any layout file that cannot be read.
+  stagekeeper layout load "<name>" [--wait N]
+                                Load a saved layout: its stages, settings, bookmarks and Dock apps replace
+                                the ones in use (waits up to N s, default 90, for windows). The menu-bar
+                                app does it when it is running.
   stagekeeper layout delete "<name>"
                                 Delete a saved layout.
   stagekeeper agent             Run the menu-bar item.
@@ -112,6 +116,24 @@ case "layout":
         }
     case "list":
         runCLI { print(try Actions.describeNamed()) }
+    case "load":
+        guard let request = LoadRequest.parse(arguments: Array(rest.dropFirst())) else { print(usage); exit(2) }
+        runCLI {
+            let running = AgentCheck.agentRunning(stateFile: Paths.stages) { AgentCheck.isAgent(pid: $0, ownPid: getpid()) }
+            // `Log.write` echoes to the terminal.
+            try LoadCommand.run(request, agentRunning: running, say: Log.write, open: { NSWorkspace.shared.open($0) }) { request in
+                try LoadRunner.run(steps: LoadRunner.steps(for: request, host: .init(
+                    begin: {},
+                    // No menu-bar app is running, so the file names none.
+                    writeStages: { current in
+                        StagesFile.write(StagesFile.encode(numbered: Actions.numbered(), currentID: current,
+                                                           stageManagerOn: false, agentPid: 0, now: Date()),
+                                         to: Paths.directory)
+                    },
+                    // The menu-bar app reads the settings when it starts.
+                    reloadSettings: {}, post: { _ in }, end: {})))
+            }
+        }
     case "delete" where !words.isEmpty:
         runCLI {
             try NamedLayoutStore.delete(words)

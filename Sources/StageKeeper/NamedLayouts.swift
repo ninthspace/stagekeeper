@@ -85,8 +85,13 @@ enum NamedLayoutStore {
     static func fileName(for name: String) -> String {
         var text = name.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
         text = text.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
-        text = String(text.drop { $0 == "." || $0.isWhitespace })
+        text = String(text.drop { $0 == "." || isSpace($0) })
         return cut(text, toBytes: 200)
+    }
+
+    /// A space as `trimmingCharacters` counts them, a zero-width one included, or as Swift does.
+    private static func isSpace(_ character: Character) -> Bool {
+        character.isWhitespace || character.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
     }
 
     /// The comparison key: the file name, lowercased.
@@ -94,7 +99,8 @@ enum NamedLayoutStore {
         cut(fileName(for: name).lowercased(), toBytes: 200)
     }
 
-    /// `text` cut at a character boundary to at most `limit` bytes of UTF-8.
+    /// `text` cut at a character boundary to at most `limit` bytes of UTF-8, with no space left at
+    /// the end: the key of a file name must be the key of the name it was made from.
     private static func cut(_ text: String, toBytes limit: Int) -> String {
         var result = ""
         var bytes = 0
@@ -104,6 +110,7 @@ enum NamedLayoutStore {
             result.append(character)
             bytes += size
         }
+        while let last = result.last, isSpace(last) { result.removeLast() }
         return result
     }
 
@@ -116,9 +123,9 @@ enum NamedLayoutStore {
         try AtomicFile.write(try encoder.encode(layout), to: url)
     }
 
-    /// The layout whose file name has the same key as `name`.
+    /// The layout whose file name has the same key as `name`, or the backup when no layout has it.
     static func load(name: String) throws -> NamedLayout {
-        guard let url = try existing(name) else { throw NamedLayoutError.notFound(name) }
+        guard let url = try existing(name) ?? existing(name, in: backupsFolder) else { throw NamedLayoutError.notFound(name) }
         return try read(url)
     }
 
@@ -140,7 +147,15 @@ enum NamedLayoutStore {
     static func rename(from: String, to: String) throws {
         try check(to)
         guard let old = try existing(from) else { throw NamedLayoutError.notFound(from) }
-        if key(for: to) != key(for: from), let taken = try existing(to) {
+        try rename(file: old, to: to)
+    }
+
+    /// Renames the layout in this file of `Layouts/`, as `rename(from:to:)` does.
+    static func rename(file old: URL, to: String) throws {
+        try check(to)
+        try checkPresent(old)
+        let others = try files(in: Paths.layouts).filter { $0.lastPathComponent != old.lastPathComponent }
+        if let taken = match(to, among: others) {
             throw NamedLayoutError.exists(storedName(taken))
         }
         var layout = try read(old)
@@ -155,6 +170,46 @@ enum NamedLayoutStore {
         let listed = try files(in: Paths.layouts).first { $0.lastPathComponent == name && (try? read($0)) == nil }
         guard let url = try existing(name) ?? listed else { throw NamedLayoutError.notFound(name) }
         try FileManager.default.removeItem(at: url)
+    }
+
+    /// A layout's or a backup's file, for a list whose lines act on the file they were read from.
+    /// A name is not enough for that: files copied or renamed by hand can share one.
+    struct File: Equatable {
+        let url: URL
+        /// Nil when the file cannot be read.
+        let layout: NamedLayout?
+    }
+
+    /// The files of `list()`, in its order, or the readable backups', newest first.
+    static func layoutFiles() throws -> [File] {
+        let all = try files(in: Paths.layouts).map { File(url: $0, layout: try? read($0)) }
+        return all.filter { $0.layout != nil }.sorted {
+            $0.layout!.name.localizedCaseInsensitiveCompare($1.layout!.name) == .orderedAscending
+        } + all.filter { $0.layout == nil }
+    }
+
+    static func backupFiles() throws -> [File] {
+        try files(in: backupsFolder).map { File(url: $0, layout: try? read($0)) }.filter { $0.layout != nil }
+            .sorted { $0.layout!.savedAt > $1.layout!.savedAt }
+    }
+
+    /// Removes this layout's or backup's file and nothing else.
+    static func delete(file: URL) throws {
+        try checkPresent(file)
+        try FileManager.default.removeItem(at: file)
+    }
+
+    private static func checkPresent(_ file: URL) throws {
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            throw NamedLayoutError.notFound(file.deletingPathExtension().lastPathComponent)
+        }
+    }
+
+    /// When a layout or a backup was last written, renamed or deleted: each changes its folder's date.
+    static var changed: [Date?] {
+        [Paths.layouts, backupsFolder].map {
+            (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date
+        }
     }
 
     /// Throws what `save` would throw for `name` before anything is written: a refused name, or
@@ -182,7 +237,13 @@ enum NamedLayoutStore {
     /// file, which the write replaced but which keeps its old spelling: it is renamed to the new
     /// one. Otherwise the old file is removed.
     private static func write(_ layout: NamedLayout, replacing old: URL) throws {
+        let oldKey = key(for: storedName(old))
         try write(layout)
+        // The menu's "Last loaded" line follows the layout to its new name or spelling. The layout
+        // is written, so a failure here does not fail the save or rename.
+        try? AgentState.update {
+            if let name = $0.lastLoaded?.name, key(for: name) == oldKey { $0.lastLoaded?.name = layout.name }
+        }
         let new = Paths.layouts.appendingPathComponent("\(fileName(for: layout.name)).json")
         guard old.lastPathComponent != new.lastPathComponent else { return }
         if fileNumber(old) != nil, fileNumber(old) == fileNumber(new) {
@@ -198,11 +259,22 @@ enum NamedLayoutStore {
         ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.systemFileNumber] as? NSNumber)?.uint64Value
     }
 
-    /// The file in `Layouts/` whose name has the same key as `name`.
-    private static func existing(_ name: String) throws -> URL? {
-        let wanted = key(for: name)
-        return try files(in: Paths.layouts).first { key(for: $0.deletingPathExtension().lastPathComponent) == wanted }
+    /// The file in `folder`, or `Layouts/`, that holds the layout called `name`.
+    private static func existing(_ name: String, in folder: URL = Paths.layouts) throws -> URL? {
+        match(name, among: try files(in: folder))
     }
+
+    /// The file whose name has the same key as `name`, or else the one the disk opens for it: a
+    /// disk that ignores case also takes "Straße" and "Strasse" for one name, whose keys differ.
+    private static func match(_ name: String, among files: [URL]) -> URL? {
+        let wanted = key(for: name)
+        guard !wanted.isEmpty, let folder = files.first?.deletingLastPathComponent() else { return nil }
+        if let same = files.first(where: { fileKey($0) == wanted }) { return same }
+        guard let number = fileNumber(folder.appendingPathComponent("\(fileName(for: name)).json")) else { return nil }
+        return files.first { fileNumber($0) == number }
+    }
+
+    private static func fileKey(_ url: URL) -> String { key(for: url.deletingPathExtension().lastPathComponent) }
 
     /// The name stored in a layout file, or its file name when it cannot be read.
     private static func storedName(_ url: URL) -> String {
@@ -265,27 +337,42 @@ enum NamedLayoutStore {
 
     private struct Version: Decodable { var version: Int }
 
-    /// Reads a layout file, refusing one that does not decode or whose version is newer.
+    /// Reads a layout file, refusing one that does not decode or whose version is newer. A file
+    /// copied or renamed by hand still holds its old name: the layout then takes the file's name,
+    /// which is the one it is found by.
     private static func read(_ url: URL) throws -> NamedLayout {
         let data = try Data(contentsOf: url)
         guard let version = try? decoder.decode(Version.self, from: data), version.version <= NamedLayout.currentVersion,
-              let layout = try? decoder.decode(NamedLayout.self, from: data)
+              var layout = try? decoder.decode(NamedLayout.self, from: data)
         else { throw NamedLayoutError.unreadable(fileName: url.lastPathComponent) }
+        if key(for: layout.name) != fileKey(url) { layout.name = url.deletingPathExtension().lastPathComponent }
         return layout
     }
 }
 
 extension Actions {
+    /// The desktops `saveShowing` saves: those showing, without any that waits for a load. Such a
+    /// desktop's working layout is already the loaded one, so a save would match its stages to
+    /// that and drop their labels.
+    static func desktopsToSave(_ all: [Desktop], showing: Set<Int>, pending: Set<String>) -> [Desktop] {
+        all.filter { showing.contains($0.spaceID) && !pending.contains($0.key) }
+    }
+
+    /// Saves the working layout of each desktop showing, as that desktop.
+    static func saveShowing() throws {
+        let pending = Set(PendingLoadStore.entries().keys)
+        for desktop in desktopsToSave(Desktops.all(), showing: Desktops.showing(), pending: pending) {
+            try Desktops.acting(as: desktop) { _ = try save(automatic: true) }
+        }
+    }
+
     /// Saves the working layout of each desktop showing, as that desktop, then saves every
     /// desktop's working layout, the settings and the bookmarks under `name`.
     @discardableResult
     static func saveNamed(_ name: String, replace: Bool) throws -> NamedLayout {
         try NamedLayoutStore.checkSave(name, replace: replace)
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let showing = Desktops.showing()
-        for desktop in Desktops.all() where showing.contains(desktop.spaceID) {
-            try Desktops.acting(as: desktop) { _ = try save(automatic: true) }
-        }
+        try saveShowing()
         var layouts: [String: Layout] = [:]
         for layout in LayoutStore.loadAll() { layouts[layout.desktop ?? "main"] = layout }
         // Dates are stored as whole seconds.

@@ -126,10 +126,18 @@ struct RestorePlan: Equatable {
     var matched: [[CGWindowID?]]
 }
 
+/// The desktop was not showing once its windows had been waited for. Accessibility then lists none
+/// of them, so setting up its stages would drop their labels and places.
+struct DesktopLeft: Error, CustomStringConvertible {
+    let number: Int
+    var description: String { "Desktop \(number) was not showing, so its stages were not changed. Go to it and try again." }
+}
+
 /// Rebuilds a desktop's stages from a layout: opens saved apps that are not running, waits for
 /// their windows, matches them to the saved ones by app and title, and sets the stages.
 struct Restorer {
     var waitSeconds: Double = 90
+    var control: WaitControl?
 
     /// Pure: the stages, current stage and frames for `layout`, given the desktop's engine state
     /// and the windows open now.
@@ -166,14 +174,18 @@ struct Restorer {
     }
 
     /// Rebuilds `desktop` from `layout`, every step acting as that desktop, so a desktop switch
-    /// during the wait does not rebuild another one. The layout comes from the caller.
-    func run(layout: Layout, desktop: Desktop) throws -> RestoreReport {
+    /// during the wait does not rebuild another one. The layout comes from the caller. Returns
+    /// the plan applied and its report. Throws `DesktopLeft`, with the stages and the saved layout
+    /// unchanged, when the desktop is not showing after the wait.
+    @discardableResult
+    func run(layout: Layout, desktop: Desktop) throws -> (plan: RestorePlan, report: RestoreReport) {
         try Desktops.acting(as: desktop) {
             var layout = layout
             layout.desktop = desktop.key
             _ = try Snapshot.take()
             launchMissingApps(layout)
-            let snapshot = waitForWindows(layout)
+            let snapshot = try waitForWindows(layout)
+            guard Desktops.isShowing(desktop) else { throw DesktopLeft(number: desktop.number) }
             let plan = Self.plan(layout: layout, desktop: Engine.desktopState(for: desktop.key) ?? Engine.DesktopState(),
                                  snapshot: snapshot)
             Engine.rebuild(plan, snapshot: snapshot)
@@ -191,7 +203,7 @@ struct Restorer {
             layout.bootTime = System.bootTime
             try LayoutStore.write(layout, kind: .working)
             Log.write(report.summary)
-            return report
+            return (plan, report)
         }
     }
 
@@ -220,26 +232,70 @@ struct Restorer {
     }
 
     /// Waits until every saved window has a live match, or (after at least 15 s) the window
-    /// count has not changed for five seconds, or the timeout passes.
-    private func waitForWindows(_ layout: Layout) -> Snapshot {
-        let start = Date()
-        let deadline = start.addingTimeInterval(waitSeconds)
-        let needed = Self.wanted(layout).windows.count
-        var lastCount = -1
-        var steadySince = Date()
+    /// count has not changed for five seconds, or the timeout passes, or `control` stops it.
+    private func waitForWindows(_ layout: Layout) throws -> Snapshot {
+        let snapshot = Self.wait(seconds: waitSeconds, wanted: Self.wanted(layout).windows.count, control: control) { () -> (value: Snapshot, found: Int, windows: Int)? in
+            guard let snapshot = try? Snapshot.take() else { return nil }
+            let found = Matcher.match(layout, snapshot, loose: true).joined().compactMap { $0 }.count
+            return (snapshot, found, snapshot.windows.count)
+        }
+        guard let snapshot else { throw StageError.other("The windows could not be read, so the stages were not changed.") }
+        return snapshot
+    }
+
+    /// The wait itself: `read` gives what is there now, how many of the wanted windows are among
+    /// it and how many windows there are in all, or nil when they cannot be read. It is called
+    /// once a second; a stop is looked for every 0.25 s between reads and ends the wait with the
+    /// last read, which is nil when none succeeded. Nil also when the time is up and the windows
+    /// cannot be read.
+    static func wait<Value>(seconds: Double, wanted: Int, control: WaitControl?, now: () -> Date = Date.init,
+                            sleep: (Double) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                            read: () -> (value: Value, found: Int, windows: Int)?) -> Value? {
+        defer { control?.progress(nil) }
+        let start = now()
+        let deadline = start.addingTimeInterval(seconds)
+        var last: (value: Value, found: Int, windows: Int)?
+        var steadySince = start
+        control?.progress(.init(found: 0, wanted: wanted))
         while true {
-            if let snapshot = try? Snapshot.take() {
-                let found = Matcher.match(layout, snapshot, loose: true).joined().compactMap { $0 }.count
-                if found == needed { return snapshot }
-                if snapshot.windows.count != lastCount {
-                    lastCount = snapshot.windows.count
-                    steadySince = Date()
-                } else if Date().timeIntervalSince(steadySince) > 5, Date().timeIntervalSince(start) > 15 {
-                    return snapshot
+            if let current = read() {
+                control?.progress(.init(found: current.found, wanted: wanted))
+                if current.found == wanted { return current.value }
+                if current.windows != last?.windows {
+                    steadySince = now()
+                } else if now().timeIntervalSince(steadySince) > 5, now().timeIntervalSince(start) > 15 {
+                    return current.value
                 }
-                if Date() > deadline { return snapshot }
+                if now() > deadline { return current.value }
+                last = current
+            } else if now() > deadline {
+                return nil
             }
-            Thread.sleep(forTimeInterval: 1)
+            for step in 0...4 {
+                if step > 0 { sleep(0.25) }
+                if control?.isStopped == true {
+                    Log.write("Stopped waiting for windows: \(last?.found ?? 0) of \(wanted) found.")
+                    return last?.value
+                }
+            }
         }
     }
+}
+
+/// Follows a wait for windows and stops it, from another thread.
+final class WaitControl: @unchecked Sendable {
+    struct Progress: Equatable {
+        var found: Int
+        var wanted: Int
+    }
+
+    /// Called on the waiting thread as the wait starts, after each read, and with nil when the wait is over.
+    let progress: (Progress?) -> Void
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(progress: @escaping (Progress?) -> Void) { self.progress = progress }
+
+    var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    func stop() { lock.lock(); stopped = true; lock.unlock() }
 }

@@ -9,7 +9,8 @@
 **Story**: 1  
 **Status**: Pending  
 **Blocked by**: —  
-**Satisfies**: FR1, FR6, FR7, FR8, FR9
+**Satisfies**: FR1, FR6, FR7, FR8, FR9  
+**Amended**: two-display check of pending loads taken over from Epic 01-04 Story 5 — user decision (2026-12-16) — cited: docs/epics/01-04-epic-loading-named-layouts.md Story 5
 
 **Acceptance Criteria**:
 
@@ -19,5 +20,6 @@
   - the desktop showing comes back as saved, with its labels, colours, shortcut, bookmark and Dock apps;
   - the other desktop comes back as saved when you go to it. `[user]`
 - After that load, **Undo Last Load** brings back the arrangement and settings from before it. `[user]`
+- With "Displays have separate Spaces" turned on and two displays, load a layout that has both displays' desktops. The other display's desktop is set up when you click a window on it. `[user]`
 
 ---

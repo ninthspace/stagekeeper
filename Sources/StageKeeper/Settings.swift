@@ -283,11 +283,16 @@ extension Actions {
 
 // MARK: Window
 
-/// The Settings window: each labelled stage's colour and shortcut, the palette, and the
-/// Fetch Bookmarked Windows shortcut. `changed` is called after each change so the menu bar
+/// The Settings window: each labelled stage's colour and shortcut, the palette, the app's own
+/// shortcuts, and the named layouts. `changed` is called after each change so the menu bar
 /// can register the shortcuts and redraw.
 enum SettingsWindow {
     nonisolated(unsafe) private static var window: NSWindow?
+
+    /// Fires every second. The panes read the files again on it, since a load, the command line
+    /// and the menu change them while the window is open.
+    static let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    static var isVisible: Bool { window?.isVisible ?? false }
 
     static func show(changed: @escaping () -> Void) {
         installEditMenu()
@@ -337,6 +342,7 @@ private struct SettingsView: View {
             StagesPane(changed: changed).tabItem { Text("Stages") }
             PalettePane(changed: changed).tabItem { Text("Palette") }
             ShortcutsPane(changed: changed).tabItem { Text("Shortcuts") }
+            LayoutsPane().tabItem { Text("Layouts") }
         }
         .padding()
         .frame(width: 620, height: 460)
@@ -361,6 +367,14 @@ private final class Debounce {
         pending = item
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
+    func cancel() { pending?.cancel() }
+}
+
+extension View {
+    /// Runs `body` every second while the Settings window is on screen.
+    fileprivate func onSettingsTick(_ body: @escaping () -> Void) -> some View {
+        onReceive(SettingsWindow.tick) { _ in if SettingsWindow.isVisible { body() } }
+    }
 }
 
 // MARK: Stages
@@ -368,7 +382,7 @@ private final class Debounce {
 private struct StagesPane: View {
     let changed: () -> Void
 
-    struct Row: Identifiable {
+    struct Row: Identifiable, Equatable {
         let id: UUID
         var label: String
         /// The label as saved, put back when an edit is refused.
@@ -378,11 +392,15 @@ private struct StagesPane: View {
     }
 
     @State private var rows: [Row] = []
+    /// The rows as last read from the files.
+    @State private var read: [Row] = []
+    /// The palette the colour menu offers.
+    @State private var palette = Settings.current.palette
     @State private var shortcuts: [UUID: Shortcut] = [:]
     @State private var message: String?
     @FocusState private var focused: UUID?
     @State private var deleting: Row?
-    private let debounce = Debounce()
+    @State private var debounce = Debounce()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -395,7 +413,7 @@ private struct StagesPane: View {
                 ForEach($rows) { $row in
                     HStack(spacing: 10) {
                         Menu {
-                            ForEach(Palette.colours, id: \.hex) { entry in
+                            ForEach(palette ?? Palette.defaultColours, id: \.hex) { entry in
                                 Button(entry.name) { setColour(&row, entry.hex) }
                             }
                             Divider()
@@ -439,6 +457,7 @@ private struct StagesPane: View {
             if let message { Text(message).foregroundStyle(.red) }
         }
         .onAppear(perform: load)
+        .onSettingsTick(refresh)
         .confirmationDialog("Delete \(deleting?.label ?? "")?", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("Delete", role: .destructive) { if let row = deleting { delete(row) } }
@@ -467,6 +486,30 @@ private struct StagesPane: View {
     }
 
     private func load() {
+        rows = Self.readRows()
+        read = rows
+        shortcuts = Shortcuts.stages()
+        palette = Settings.current.palette
+    }
+
+    /// Shows what another part of StageKeeper, or a load, wrote since the last read. A label being
+    /// typed stays in its field.
+    private func refresh() {
+        let fresh = Self.readRows()
+        if fresh != read {
+            let typed = rows.first { $0.id == focused && $0.label != $0.saved }
+            read = fresh
+            rows = fresh.map { row in
+                var row = row
+                if let typed, typed.id == row.id { row.label = typed.label }
+                return row
+            }
+        }
+        if Shortcuts.stages() != shortcuts { shortcuts = Shortcuts.stages() }
+        if Settings.current.palette != palette { palette = Settings.current.palette }
+    }
+
+    private static func readRows() -> [Row] {
         let desktops = Desktops.all()
         var rows: [Row] = []
         for layout in LayoutStore.loadAll() {
@@ -477,8 +520,7 @@ private struct StagesPane: View {
             }
         }
         let order = Dictionary(uniqueKeysWithValues: Actions.numbered().enumerated().compactMap { i, s in s.id.map { ($0, i) } })
-        self.rows = rows.sorted { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }
-        shortcuts = Shortcuts.stages()
+        return rows.sorted { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }
     }
 
     private func reload() {
@@ -519,8 +561,10 @@ private struct PalettePane: View {
         var hex: String
     }
 
-    @State private var colours: [Entry] = Palette.colours.map { Entry(name: $0.name, hex: $0.hex) }
-    private let debounce = Debounce()
+    @State private var colours: [Entry] = []
+    /// The palette as last read or written here. Another value in `settings.json` came from elsewhere.
+    @State private var known: [Settings.PaletteColour] = []
+    @State private var debounce = Debounce()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -555,12 +599,25 @@ private struct PalettePane: View {
                 Button("Restore Defaults") { colours = Palette.defaults.map { Entry(name: $0.name, hex: $0.hex) } }
             }
         }
+        .onAppear(perform: refresh)
+        .onSettingsTick(refresh)
         .onChange(of: colours) { _, value in
+            let palette = value.map { Settings.PaletteColour(name: $0.name, hex: $0.hex) }
+            guard palette != known else { return debounce.cancel() }
             debounce.run {
-                Settings.update { $0.palette = value.map { .init(name: $0.name, hex: $0.hex) } }
+                Settings.update { $0.palette = palette }
+                known = palette
                 changed()
             }
         }
+    }
+
+    private func refresh() {
+        let now = Settings.current.palette ?? Palette.defaultColours
+        guard now != known else { return }
+        debounce.cancel()
+        known = now
+        colours = now.map { Entry(name: $0.name, hex: $0.hex) }
     }
 }
 
@@ -639,6 +696,134 @@ private struct ShortcutsPane: View {
             if let message { Text(message).foregroundStyle(.red) }
             Spacer()
         }
+        .onAppear(perform: refresh)
+        .onSettingsTick(refresh)
+    }
+
+    private func refresh() {
+        if fetch != Shortcuts.fetch { fetch = Shortcuts.fetch }
+        if radial != Shortcuts.radial { radial = Shortcuts.radial }
+        if back != Shortcuts.back { back = Shortcuts.back }
+        if forward != Shortcuts.forward { forward = Shortcuts.forward }
+    }
+}
+
+// MARK: Layouts
+
+/// The named layouts, then the backups made before each load. Loading is in the menu.
+private struct LayoutsPane: View {
+    @State private var rows: [LayoutsMenu.Row] = []
+    /// The folders' dates when `rows` was read.
+    @State private var read: [Date?]?
+    /// The last read failed, and `message` says so.
+    @State private var unreadable = false
+    @State private var message: String?
+    @FocusState private var focused: URL?
+    @State private var deleting: LayoutsMenu.Row?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Layouts saved with Save Layout As… in the menu. Click a name to rename it. Load one from the Layouts menu. A backup is made before each load, and the newest \(NamedLayoutStore.backupsKept) are kept.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            List {
+                Section("Layouts") {
+                    if !rows.contains(where: { $0.kind != .backup }) {
+                        Text("No saved layouts").foregroundStyle(.secondary)
+                    }
+                    ForEach($rows) { $row in if row.kind != .backup { line($row) } }
+                }
+                Section("Backups") {
+                    if !rows.contains(where: { $0.kind == .backup }) {
+                        Text("No backups").foregroundStyle(.secondary)
+                    }
+                    ForEach($rows) { $row in if row.kind == .backup { line($row) } }
+                }
+            }
+            if let message { Text(message).foregroundStyle(.red) }
+        }
+        .onAppear(perform: refresh)
+        .onSettingsTick(refresh)
+        .confirmationDialog("Delete “\(deleting?.saved ?? "")”?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+            Button("Delete", role: .destructive) { if let row = deleting { delete(row) } }
+        } message: {
+            Text("This cannot be undone. The stages you have now are not affected.")
+        }
+        // Leaving a name field saves it, as Return does.
+        .onChange(of: focused) { previous, _ in
+            if let previous, let row = rows.first(where: { $0.id == previous }) { rename(row) }
+        }
+    }
+
+    private func line(_ row: Binding<LayoutsMenu.Row>) -> some View {
+        HStack(spacing: 10) {
+            if row.wrappedValue.kind == .layout {
+                TextField("Name", text: row.name)
+                    .textFieldStyle(.plain)
+                    .focused($focused, equals: row.wrappedValue.id)
+                    .onSubmit { rename(row.wrappedValue) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help("Click to rename; Return saves")
+            } else {
+                Text(row.wrappedValue.name)
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Text(row.wrappedValue.savedAt?.formatted(date: .abbreviated, time: .shortened) ?? "Cannot be read")
+                .foregroundStyle(.secondary)
+            Button { askToDelete(row.wrappedValue) } label: { Image(systemName: "trash") }
+                .buttonStyle(.borderless)
+                .help(row.wrappedValue.kind == .backup ? "Delete this backup" : "Delete this layout")
+        }
+    }
+
+    private func refresh() {
+        // The dates are taken first, so a change during the read is picked up on the next tick.
+        let dates = NamedLayoutStore.changed
+        if read != dates { load(dates) }
+    }
+
+    /// Reads the files again. A name being typed stays in its field.
+    private func load(_ dates: [Date?] = NamedLayoutStore.changed) {
+        do {
+            let typed = rows.first { $0.id == focused && $0.name != $0.saved }
+            rows = LayoutsMenu.rows(layouts: try NamedLayoutStore.layoutFiles(), backups: try NamedLayoutStore.backupFiles()).map { row in
+                var row = row
+                if let typed, typed.id == row.id { row.name = typed.name }
+                return row
+            }
+            read = dates
+            if unreadable { (unreadable, message) = (false, nil) }
+        } catch { (unreadable, message) = (true, "The layouts cannot be read: \(error.localizedDescription)") }
+    }
+
+    private func rename(_ row: LayoutsMenu.Row) {
+        guard row.name != row.saved else { return }
+        do {
+            try NamedLayoutStore.rename(file: row.file, to: row.name)
+            (unreadable, message) = (false, nil)
+        } catch { (unreadable, message) = (false, LayoutsMenu.refusal(for: error)) }
+        // A refused name goes back to the saved one.
+        if let index = rows.firstIndex(where: { $0.id == row.id }) { rows[index].name = row.saved }
+        load()
+    }
+
+    /// A name typed and not saved is dropped, or leaving its field for the question would rename
+    /// the file the question is about.
+    private func askToDelete(_ row: LayoutsMenu.Row) {
+        if let index = rows.firstIndex(where: { $0.id == row.id }) { rows[index].name = row.saved }
+        message = nil
+        deleting = row
+    }
+
+    private func delete(_ row: LayoutsMenu.Row) {
+        deleting = nil
+        do {
+            try NamedLayoutStore.delete(file: row.file)
+            (unreadable, message) = (false, nil)
+        } catch { (unreadable, message) = (false, "\(error)") }
+        load()
     }
 }
 

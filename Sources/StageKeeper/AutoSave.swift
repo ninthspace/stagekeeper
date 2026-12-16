@@ -137,12 +137,16 @@ final class AutoSaver: @unchecked Sendable {
 
     enum Event { case desktopSwitch, wake, unlock }
 
+    /// Work that rewrites the working layouts, during which nothing is saved automatically.
+    enum Block { case load, pendingLoad }
+
     private let lock = NSLock()
     private var decider = AutoSave.Decider()
     private var appStarted: Date?
     private var lastDesktopSwitch: Date?
     private var lastWake: Date?
     private var lastUnlock: Date?
+    private var blocks: Set<Block> = []
     /// Desktops whose last automatic save failed, so a failure is logged once per change.
     private var failed: Set<String> = []
 
@@ -158,6 +162,16 @@ final class AutoSaver: @unchecked Sendable {
         case .wake: lastWake = now
         case .unlock: lastUnlock = now
         }
+    }
+
+    func block(_ block: Block) {
+        lock.lock(); defer { lock.unlock() }
+        blocks.insert(block)
+    }
+
+    func unblock(_ block: Block) {
+        lock.lock(); defer { lock.unlock() }
+        blocks.remove(block)
     }
 
     /// Feeds each desktop showing to the decider, as that desktop, and saves the ones it picks.
@@ -193,14 +207,18 @@ final class AutoSaver: @unchecked Sendable {
         }
     }
 
-    private func inputs(_ key: String, state: Engine.DesktopState) -> AutoSave.Inputs {
+    /// The state a save of the desktop `key` is decided on. Internal for tests.
+    func inputs(_ key: String, state: Engine.DesktopState) -> AutoSave.Inputs {
         let saved = LayoutStore.load(key)?.stages.filter { $0.closed != true }.reduce(0) { $0 + $1.windows.count }
+        let pending = PendingLoadStore.entry(for: key) != nil
         return locked {
             // A restore never overlaps a tick: ticks skip while `busy`, and a restore waits for a
-            // tick under way. Loads and pending loads come with layout load (01-04).
+            // tick under way.
             AutoSave.Inputs(appStarted: appStarted ?? Date(), lastDesktopSwitch: lastDesktopSwitch,
                             lastWake: lastWake, lastUnlock: lastUnlock,
                             locked: SleepWake.locked, waiting: SleepWake.waiting,
+                            loadRunning: blocks.contains(.load), pendingLoadRunning: blocks.contains(.pendingLoad),
+                            pendingLoadHere: pending,
                             windowCount: state.stages.reduce(0) { $0 + $1.windows.count },
                             lastSavedWindowCount: saved)
         }

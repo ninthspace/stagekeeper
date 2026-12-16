@@ -42,11 +42,26 @@ StageKeeper updates itself from the checkout it was installed from. `install.sh`
 
 ### Saving and restarting
 
-**Save Layout** saves the stages of the desktop you are on, with their labels and colours, as that desktop's checkpoint: **Restore Layout** goes back to it. Labelling or colouring a stage also saves the working layout, and the new label or colour is copied into the checkpoint, as is forgetting or deleting a stage. Within one boot the stages are kept as they are; the save is for after a restart.
+StageKeeper saves the stages of each desktop that is showing automatically: which windows are in each stage, where they are, and the labels and colours. A change is saved once it has stood for 5 seconds. Nothing is saved in the first minute after StageKeeper starts, while the screen is locked, just after waking, unlocking or switching desktop, during a restore or a load, while a load waits for that desktop, while windows are being put back after the displays changed, or while fewer than half of the desktop's saved windows can be seen, so a half-finished arrangement does not replace a good one. A stage with a label or a colour is kept in the save after its last window closes.
 
-After a restart StageKeeper rebuilds each desktop's stages from its last save the first time it reads that desktop, matching windows by app and title. Windows that appear later join the current stage.
+After a restart StageKeeper rebuilds each desktop's stages from that automatic save the first time it reads the desktop, matching windows by app and title. Windows that appear later join the current stage.
 
-**Restore Layout** (or `stagekeeper restore`) rebuilds this desktop's stages from its last **Save Layout**: it opens saved apps that are not running, waits up to 90 seconds for their windows, matches them to the saved ones by app and title, and puts each window back in its saved stage at its saved position and size. Windows not in the save stay together in the stages they were in. When the menu-bar app is running, `stagekeeper restore` asks it to do the restore.
+**Save Layout** (⌘S while the menu is open, or `stagekeeper save`) keeps a checkpoint of the desktop you are on, which automatic saves do not change. **Restore Layout** (⌘R, or `stagekeeper restore`) goes back to that last manual save, not to the last automatic one. It opens saved apps that are not running, waits up to 90 seconds for their windows, matches them to the saved ones by app and title, and puts each window back in its saved stage at its saved position and size. Windows not in the save stay together in the stages they were in. When the menu-bar app is running, `stagekeeper restore` asks it to do the restore.
+
+Each desktop has one checkpoint, and the manual save before it is kept as `<desktop>.previous.json`. Changing a stage's label or colour, forgetting a stage or deleting it changes the checkpoint too, so Restore does not bring back a stage you deleted or a label you changed.
+
+### Named layouts
+
+A named layout keeps every desktop's stages with their labels, colours and windows, the palette, all shortcuts and the bookmarks. They are in the menu under **Layouts**:
+
+- **Save Layout As…** saves what is there now under a name. A name that is already used is replaced only after asking. Names starting "Before load" are refused, since backups have them.
+- **Load:** choose a layout's name, here or in the [radial menu](#radial-menu). After asking, StageKeeper replaces the stages on the desktops in the layout, the palette, all shortcuts, the bookmarks and the Dock apps, then sets up the desktop you are on as Restore does. A desktop that is not in the layout is left alone, and one in the layout that no longer exists is skipped. A notification says which windows were not found.
+- **Stop Waiting:** while a load waits for windows, the menu shows how many have been found. Stop Waiting sets up the ones found so far.
+- **Other desktops** are set up when you next go to them. Until then each has a line such as "Desktop 2: Work applies when you go there"; **Cancel** under it keeps that desktop's stages as they are.
+- **Undo Last Load** loads the backup made just before the last load. The newest three backups are kept, and the two older ones are listed under it as "Before load" with the date and time. Loading a backup makes a backup too.
+- **Last loaded** names the last layout or backup loaded. It adds "(changed)" when the labelled and coloured stages on the desktops the load has set up are no longer those in the layout: one was added or removed, or has another label, colour or number of windows of an app. Window titles are not compared, since they change as you work, nor is which stage a bookmarked window is in, since it moves with you.
+
+Rename and delete layouts, and delete backups, in the [Layouts tab of Settings](#settings). `stagekeeper layout` on the [command line](#command-line) saves, lists, loads and deletes layouts, and loads a backup by its name.
 
 ## Radial menu
 
@@ -55,6 +70,7 @@ Click or tap the trackpad with four fingers, or press ⌃⌥R, to open a round m
 - **Inner ring:** this desktop's stages (up to eight), most recently used first. A labelled stage shows its label on a tile in its colour; a stage without a label shows its position in the ring, and the box under the menu names its apps. The current stage is outlined in white. Click one to switch to it. Hold ⌥ to move the window instead.
 - **Windows:** rest the pointer on a stage for a moment and the outer ring shows that stage's windows in place of the actions (up to eight), each with its app's icon and title. They stay while the pointer crosses other stages or the centre on its way to one. Click a window to switch to its stage and bring it to the front.
 - **Outer ring**, clockwise from the top: Tile, Bookmark, Fetch Bookmarked Windows, other desktops' stages, Move, Colour, Label, Save. Other desktops and Colour replace the inner ring with their choices; the centre then goes back.
+- **Loading a layout:** rest the pointer on Save for a moment and the inner ring shows the named layouts, up to the eight saved last. Click one to load it, after asking. Clicking Save itself saves this desktop's stages.
 - **Move:** every stage you can move the window to appears in arcs of eight across the bottom half of the menu, outside the actions ring: New stage first, then the other stages by recent use, then labelled stages with no open windows (greyed). Each further eight adds an arc further out, up to 24 stages. The box naming what you point at moves above the menu.
 - **Tile:** pointing at Tile opens an arc across the top half with nine positions for the window: halves, quarters and Maximise. The arc stays open while you cross the outer ring towards it, and closes when you move back into the inner ring.
 - **Centre:** opens All stages.
@@ -106,11 +122,12 @@ By default, labelled stages get ⌃⌥1 to ⌃⌥9: desktop 1's labelled stages 
 
 ## Settings
 
-**Settings…** (⌘, while the menu is open) opens a window with three tabs:
+**Settings…** (⌘, while the menu is open) opens a window with four tabs:
 
 - **Stages:** every labelled stage on every desktop. Click a label to rename it (a label another stage has is refused). Set its colour from the palette or with any colour, and record its shortcut: click the shortcut, then press a key with ⌃, ⌥ or ⌘ (a function key works on its own; Esc cancels). The menu beside it sets the stage back to Automatic (the next free ⌃⌥1–9) or to no shortcut. The bin deletes the stage, after asking: its windows join the current stage of its desktop and none are closed, and its label, colour, shortcut and Dock app are removed. Deleting the current stage leaves its windows where they are, as a stage without a label. A stage on another desktop gives its windows to that desktop's current stage, and they come on screen when you next go there.
 - **Palette:** rename, recolour, add and remove the colours offered for stages. Restore Defaults puts back the ten built-in colours. Changing a palette colour does not recolour stages that already use it.
 - **Shortcuts:** the shortcuts for Fetch Bookmarked Windows (⌃⌥0 by default), the radial menu (⌃⌥R by default), and Back and Forward (⌃⌥[ and ⌃⌥] by default), or none.
+- **Layouts:** the layouts saved with **Save Layout As…**, each with when it was saved, and below them the backups made before each load. Click a layout's name to rename it (a name another layout has is refused). The bin deletes a layout or a backup, after asking; your stages are not affected.
 
 `open stagekeeper://settings` also opens the window.
 
@@ -123,7 +140,7 @@ Each labelled stage has a small app in `~/Applications/StageKeeper Stages`, name
 The command-line tool needs Accessibility permission for the terminal that runs it.
 
 ```
-stagekeeper save                Save every stage on this desktop (labels are kept).
+stagekeeper save                Save every stage on this desktop as its checkpoint (labels are kept).
 stagekeeper list                Show this desktop's stages and their labels.
 stagekeeper list --json         Print stages.json: every labelled stage in shortcut order, the current one marked, with agentRunning.
 stagekeeper label "<name>"      Label the current stage ("" removes the label).
@@ -133,17 +150,34 @@ stagekeeper reveal              Put every hidden window back on screen.
 stagekeeper update [--check]    Install the newest version from the checkout (--check only reports it).
 stagekeeper version             Show the installed version and the checkout it came from.
 stagekeeper restore [--wait N]  Open saved apps and rebuild this desktop's stages from the last Save Layout.
+stagekeeper layout save "<name>" [--replace]
+                                Save every desktop's stages, the settings and the bookmarks under a name
+                                (--replace overwrites a layout of that name).
+stagekeeper layout list         Show the saved layouts, and any layout file that cannot be read.
+stagekeeper layout load "<name>" [--wait N]
+                                Load a saved layout, or a backup by its name. It does not ask first.
+stagekeeper layout delete "<name>"
+                                Delete a saved layout.
 stagekeeper agent               Run the menu-bar item.
+stagekeeper help                Show these commands and where the files are.
 ```
+
+`--wait N` sets how many seconds to wait for windows; the default is 90. When the menu-bar app is running, it does the restore or load.
 
 ## Files
 
 All in `~/Library/Application Support/StageKeeper/` unless noted:
 
-- `Desktops/`: the layout of each desktop, named after the desktop's ID (`main.json` for the first). `<name>.saved.json` is the last **Save Layout**, which Restore uses, and `<name>.previous.json` the one before it.
+- `Desktops/`: each desktop's files, named after the desktop's ID (`main` for the first):
+  - `<desktop>.json`: the working layout, which automatic saves and loads write and a restart reads.
+  - `<desktop>.saved.json`: the last **Save Layout**, which Restore uses.
+  - `<desktop>.previous.json`: the **Save Layout** before it.
+- `Layouts/`: the named layouts, one file each.
+- `Layouts/Backups/`: the newest three "Before load" backups.
+- `pending-loads.json`: the desktops a load has yet to set up, with the stages each gets and the ones it had. A file that cannot be read is kept as `pending-loads.unreadable.json` at the next load.
 - `engine.json`: StageKeeper's stages: each desktop's stages, the current one, and the frames of hidden windows. Thrown away after a restart, when the stages are rebuilt from the saved layouts. A file that cannot be read is kept as `engine.unreadable.json`.
 - `settings.json`: palette and shortcuts.
-- `state.json`: bookmarks and your own wallpaper for each screen and desktop.
+- `state.json`: bookmarks, the last layout loaded, and your own wallpaper for each screen and desktop.
 - `Wallpapers/`: the colour wallpapers.
 - `~/Applications/StageKeeper Stages`: the Dock apps. `uninstall.sh` removes them.
 - `~/Library/Logs/StageKeeper.log`: the log.

@@ -61,7 +61,7 @@
 **Started**: cpm-next 0.26.0 (2026-12-08)  
 **Test run**: 1 (0 full, 1 targeted) — targeted — swift test --filter 'KeptStagesAndFramesStory2Tests|ManualCheckpointStory1Tests|ClosedStageStory3Tests|MatchedWithWindowsStory3Tests|MovableFileRootStory1Tests|NumberedTests': 61 passed, 0 failed in 8s — tree 68b2d1028ebff0773c73a09fec10dbf0f428d401 — — Sources/StageKeeper/Layout.swift → deferred full run; Tests/StageKeeperTests/01-02-epic-working-layout-autosave-2-KeptStagesAndFramesTests.swift → KeptStagesAndFramesStory2Tests  
 **Audit**: pass (2026-12-08), 1 findings fixed
-**Signal**: red-text-misquoted — three recorded reds gave failure text in the lead's shorthand, not as the runner printed it (criterion 3's control and both criterion 4 reds; docs/epics/01-02-epic-working-layout-autosave.md, do step 4 red pass, audit round 1)
+**Signal**: red-text-misquoted — three recorded reds gave failure text in the lead's shorthand, not as the runner printed it (criterion 3's control and both criterion 4 reds; docs/epics/01-02-epic-working-layout-autosave.md, do step 4 red pass, audit round 1) — promoted 2026-12-16
 **Amended**: accounting and repeat criteria; dropped stage in the same fixture; hidden windows' frames from the engine (2026-12-08) — cited: docs/reviews/01-review-named-layouts-epics.md
 
 **Acceptance Criteria**:

@@ -148,8 +148,9 @@ enum LayoutStore {
         return d
     }
 
-    /// The layout of the desktop showing now.
-    static func load() -> Layout? { load(Desktops.current().key) }
+    /// The layout that describes the stages on the desktop showing now. While a load waits there,
+    /// that is not its working layout, which is already the loaded one.
+    static func load() -> Layout? { PendingLoadStore.live(Desktops.current().key) }
 
     /// When this desktop's layout was last saved.
     static var modified: Date? {
@@ -342,7 +343,7 @@ enum Actions {
     static func save(automatic: Bool, snapshot taken: Snapshot? = nil, byTimer: Bool = false) throws -> Layout {
         let desktop = Desktops.current().key
         let snapshot = try taken ?? Snapshot.take()
-        let previous = LayoutStore.load(desktop)
+        let previous = PendingLoadStore.live(desktop)
         let indices = Matcher.savedIndices(previous, snapshot)
         let hidden = Engine.hiddenFrames()
         let stages = snapshot.stages.enumerated().compactMap { index, stage -> SavedStage? in
@@ -439,8 +440,8 @@ enum Actions {
     }
 
     /// Saves, then changes the current stage with `change`, then rewrites the layout and Dock apps.
-    private static func editCurrent(_ change: (inout SavedStage) -> Void) throws -> SavedStage {
-        var layout = try save(automatic: true)
+    private static func editCurrent(snapshot: Snapshot? = nil, _ change: (inout SavedStage) -> Void) throws -> SavedStage {
+        var layout = try save(automatic: true, snapshot: snapshot)
         guard let index = layout.stages.firstIndex(where: \.current) else {
             throw StageError.other("There is no current stage with windows.")
         }
@@ -457,18 +458,19 @@ enum Actions {
     }
 
     /// Saves, then sets (or clears, when empty) the label of the current stage.
-    static func labelCurrent(_ label: String) throws {
+    static func labelCurrent(_ label: String, snapshot: Snapshot? = nil) throws {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         // Giving the current stage the name of another stage on this desktop moves that stage here:
         // its identity (shortcut, Dock app) and colour come along, and the old entry goes. This is
         // how a window becomes a labelled stage that had no open windows.
-        func named(_ stage: SavedStage) -> Bool { !stage.current && stage.label?.caseInsensitiveCompare(trimmed) == .orderedSame }
+        // Which stage is current is known only after the save: the last one may predate a switch.
+        func named(_ stage: SavedStage) -> Bool { stage.label?.caseInsensitiveCompare(trimmed) == .orderedSame }
         if !trimmed.isEmpty, LayoutStore.load()?.stages.contains(where: named) == true {
-            var layout = try save(automatic: true)
+            var layout = try save(automatic: true, snapshot: snapshot)
             guard let here = layout.stages.firstIndex(where: \.current) else {
                 throw StageError.other("There is no current stage with windows.")
             }
-            if let there = layout.stages.firstIndex(where: named) {
+            if let there = layout.stages.firstIndex(where: { !$0.current && named($0) }) {
                 let previousID = layout.stages[here].id
                 let takenID = layout.stages[there].id
                 layout.stages[here].id = takenID
@@ -489,7 +491,7 @@ enum Actions {
                 return
             }
         }
-        let stage = try editCurrent { $0.label = trimmed.isEmpty ? nil : trimmed }
+        let stage = try editCurrent(snapshot: snapshot) { $0.label = trimmed.isEmpty ? nil : trimmed }
         if trimmed.isEmpty, let id = stage.id { DockApps.remove(id) }
         Log.write(trimmed.isEmpty ? "Cleared current stage label." : "Labelled current stage \"\(trimmed)\".")
     }
@@ -520,7 +522,13 @@ enum Actions {
 
     /// Removes a saved stage, with its label, colour and Dock app, from its desktop's layout and
     /// its manual save.
-    static func forget(_ id: UUID) throws {
+    static func forget(_ id: UUID, snapshot: Snapshot? = nil) throws {
+        // While a load waits here, the stage listed is one of those there now, not a loaded one: a
+        // save makes the working layout describe them, so the stage is removed from it for good.
+        let desktop = Desktops.current().key
+        if PendingLoadStore.entry(for: desktop) != nil, LayoutStore.load(desktop)?.bootTime == nil {
+            try save(automatic: true, snapshot: snapshot)
+        }
         try remove(id, as: .forget(id))
     }
 
@@ -705,20 +713,20 @@ enum Actions {
     /// Moves a window of the current stage (the front one when `chosen` is nil) into a stage
     /// with a label or colour that has no open windows: the window becomes a stage of its own, and the saved stage
     /// is pointed at it so its label, colour and shortcut follow.
-    static func moveWindow(_ chosen: CGWindowID?, toEmptyStage id: UUID) throws {
-        guard let found = locate(id), found.layout.desktop == nil || found.layout.desktop == Desktops.current().key else {
+    static func moveWindow(_ chosen: CGWindowID?, toEmptyStage id: UUID, snapshot taken: Snapshot? = nil) throws {
+        guard let empty = LayoutStore.load()?.stages.first(where: { $0.id == id }) else {
             throw StageError.other("That stage is not on this desktop.")
         }
-        let snapshot = try Snapshot.take()
+        let snapshot = try taken ?? Snapshot.take()
         guard let front = chosen.flatMap({ snapshot.current.contains($0) ? $0 : nil }) ?? frontWindow(snapshot),
               let window = snapshot.windows[front] else {
             throw StageError.other("The current stage has no window to move.")
         }
-        let label = emptyTitle(found.layout.stages[found.index])
+        let label = emptyTitle(empty)
         let alone = snapshot.current.count == 1
         // A fresh save gives a layout of this boot: `Engine.adopt` ignores one from an earlier
         // boot, whose window IDs macOS has since reused, and the stage would stay unlabelled.
-        var layout = try save(automatic: true)
+        var layout = try save(automatic: true, snapshot: snapshot)
         guard let target = layout.stages.firstIndex(where: { $0.id == id }) else {
             throw StageError.other("That stage is no longer in the saved layout.")
         }

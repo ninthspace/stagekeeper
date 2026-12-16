@@ -11,6 +11,8 @@ final class RadialMenu {
         let perform: (@escaping () throws -> Void) -> Void
         let notify: (String) -> Void
         let labelCurrent: () -> Void
+        /// Loads a named layout, after asking.
+        let load: (String) -> Void
         let refresh: () -> Void
     }
 
@@ -171,6 +173,11 @@ final class RadialMenu {
         hooks.labelCurrent()
     }
 
+    func load(_ name: String) {
+        close()
+        hooks.load(name)
+    }
+
     func save() {
         close()
         do { try Actions.save(automatic: false); hooks.notify("Layout saved.") } catch { hooks.notify("\(error)") }
@@ -237,6 +244,8 @@ struct RadialModel {
     var currentTitle = "this stage"
     var currentColour: String?
     var otherDesktops = "Other desktops"
+    /// The named layouts Save offers to load.
+    var layouts: [String] = []
 
     static func read(at point: NSPoint) throws -> RadialModel {
         var model = RadialModel()
@@ -281,6 +290,8 @@ struct RadialModel {
         model.others = Array(model.others.prefix(8))
         if otherNumbers.count == 1, let only = otherNumbers.first { model.otherDesktops = "Desktop \(only)" }
 
+        model.layouts = LayoutsMenu.radial((try? NamedLayoutStore.list()) ?? [])
+
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let topLeft = CGPoint(x: point.x, y: primaryHeight - point.y)
         let currentWindows = Set(snapshot.current)
@@ -321,13 +332,13 @@ final class RadialView: NSView {
         ("Right half", CGRect(x: 0.5, y: 0, width: 0.5, height: 1)),
     ]
 
-    private enum Mode { case switchStage, move, desktops, colour }
+    private enum Mode { case switchStage, move, desktops, colour, layouts }
     private enum Hover: Equatable { case none, centre, inner(Int), outer(Int), arc(Int), window(Int), more(Int) }
     /// What opens outside the menu: the tile positions, the stages the Move ring has no room
     /// for, or the windows of the stage at an index of the inner ring.
     private enum Arc: Equatable { case none, tile, more, windows(Int) }
     private enum Item {
-        case stage(RadialModel.Stage), colour(String, String?), empty, newStage
+        case stage(RadialModel.Stage), colour(String, String?), layout(String), empty, newStage
         var isEmpty: Bool { if case .empty = self { return true } else { return false } }
     }
     private enum Action: CaseIterable { case tile, bookmark, fetch, desktops, move, colour, label, save }
@@ -349,8 +360,8 @@ final class RadialView: NSView {
     /// The tile and more-stages arcs open outside the outer ring; window arcs replace it.
     private static func isOuter(_ arc: Arc) -> Bool { arc == .tile || arc == .more }
     private var outerOpen: Bool { Self.isOuter(arc) }
-    /// Opens a stage's window arc once the pointer has rested on the stage, so passing over
-    /// stages on the way to the outer ring opens nothing.
+    /// Opens a stage's window arc, or the layouts Save offers, once the pointer has rested on the
+    /// stage or on Save, so passing over them on the way to somewhere else opens nothing.
     private var windowsTimer: Timer?
     private static let windowsDelay = 0.35
 
@@ -526,6 +537,7 @@ final class RadialView: NSView {
         case .move: return pad([])
         case .desktops: return pad(model.others.map { .stage($0) })
         case .colour: return Palette.colours.map { .colour($0.name, $0.hex) } + [.colour("No colour", nil)]
+        case .layouts: return pad(model.layouts.map { .layout($0) })
         }
     }
 
@@ -559,7 +571,7 @@ final class RadialView: NSView {
             return ("Move the \(app) window to…", "Point at a stage below · or hold ⌥")
         case .colour: return ("Colour \(model.currentTitle)", "Changes its dot and wallpaper")
         case .label: return ("Label \(model.currentTitle)…", "Opens the label dialog")
-        case .save: return ("Save layout", "Saves this desktop's stages")
+        case .save: return ("Save layout", "Saves this desktop's stages" + (model.layouts.isEmpty ? "" : " · rest here to load a named layout"))
         }
     }
 
@@ -570,6 +582,7 @@ final class RadialView: NSView {
         case .desktops: return mode == .desktops
         case .move: return effectiveMode == .move
         case .colour: return mode == .colour
+        case .save: return mode == .layouts
         default: return false
         }
     }
@@ -660,6 +673,13 @@ final class RadialView: NSView {
             switch next {
             case .outer(0):
                 if !showingWindows { arc = .tile }
+            case .outer(let i) where Action.allCases[i] == .save && !model.layouts.isEmpty && mode != .layouts:
+                windowsTimer = Timer.scheduledTimer(withTimeInterval: Self.windowsDelay, repeats: false) { [weak self] _ in
+                    guard let self, self.hover == next, self.effectiveMode != .move else { return }
+                    self.mode = .layouts
+                    self.arc = .none
+                    self.needsDisplay = true
+                }
             case .inner(let i):
                 let hasWindows = effectiveMode == .switchStage && i < model.stages.count && !model.stages[i].windows.isEmpty
                 if showingWindows {
@@ -724,6 +744,7 @@ final class RadialView: NSView {
             case .empty: break
             case .newStage: menu.moveToNewStage(model.window)
             case .colour(_, let hex): menu.colour(hex)
+            case .layout(let name): menu.load(name)
             case .stage(let stage):
                 switch (effectiveMode, stage.target) {
                 case (.move, .live(let id)):
@@ -822,7 +843,7 @@ final class RadialView: NSView {
             switch item {
             case .stage(let stage): tint = stage.colour.map { Palette.color($0) }
             case .colour(_, let hex): tint = hex.map { Palette.color($0) }
-            case .empty, .newStage: break
+            case .empty, .newStage, .layout: break
             }
             if let tint {
                 if case .stage = item { Self.stageFill(tint, hovered: hovered).setFill() } else { tint.withAlphaComponent(hovered ? 0.42 : 0.2).setFill() }
@@ -970,6 +991,9 @@ final class RadialView: NSView {
                 slash.lineWidth = 1.5; slash.stroke()
             }
             if hex == model.currentColour { ring(rect) }
+        case .layout(let name):
+            drawItem(.stage(.init(title: name, label: name, number: nil, colour: nil, isCurrent: false, initial: "", place: nil, target: .newStage)),
+                     at: p, width: width)
         case .stage(let stage):
             if let label = stage.label {
                 // The label, on the stage's colour, which fills the tile.
@@ -1046,6 +1070,7 @@ final class RadialView: NSView {
         case .move: modeName = "Move window"; title = "Move the \(app) window"; detail = "Point at a stage below"
         case .desktops: modeName = model.otherDesktops; title = model.otherDesktops; detail = "Point at a stage to switch desktop and stage"
         case .colour: modeName = "Colour stage"; title = "Colour for \(model.currentTitle)"; detail = "Changes its dot and wallpaper"
+        case .layouts: modeName = "Load layout"; title = "Load a named layout"; detail = "Point at a layout"
         }
         switch hover {
         case .centre where arc != .none && !outerOpen:
@@ -1076,6 +1101,8 @@ final class RadialView: NSView {
         case .inner(let i):
             switch items[i] {
             case .empty where effectiveMode == .move: title = "Move the \(app) window"; detail = "Point at a stage below"
+            case .empty where effectiveMode == .layouts: title = "Empty"; detail = "The 8 layouts saved last are here; the menu has them all"
+            case .layout(let name): title = "Load \(name)"; detail = "Replaces the stages and settings, after asking"
             case .empty: title = "Empty"; detail = "Up to 8 stages per desktop"
             case .newStage: title = "Move the \(app) window to a new stage"; detail = "It becomes a stage of its own"
             case .colour(let name, let hex): title = name; detail = hex == model.currentColour ? "Current colour" : "Colour \(model.currentTitle)"

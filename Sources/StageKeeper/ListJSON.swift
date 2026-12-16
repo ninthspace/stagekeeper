@@ -29,6 +29,15 @@ enum ListJSON {
 /// Whether a pid is the running StageKeeper agent. The agent and the CLI are the same binary, so a check by
 /// process name would match the CLI itself; this compares the process's executable and excludes `ownPid`.
 enum AgentCheck {
+    /// Whether the menu-bar app that wrote `stages.json` is running. A missing or unreadable file
+    /// means no.
+    static func agentRunning(stateFile: URL, isAgent: (Int32) -> Bool) -> Bool {
+        guard let data = try? Data(contentsOf: stateFile),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let pid = (object["agentPid"] as? NSNumber)?.int32Value else { return false }
+        return isAgent(pid)
+    }
+
     static func isAgent(pid: Int32, ownPid: Int32, executable: String) -> Bool {
         guard pid > 0, pid != ownPid, kill(pid, 0) == 0 || errno == EPERM,
               let path = executablePath(of: pid)

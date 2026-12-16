@@ -49,7 +49,7 @@ enum LoadRunner {
     }
 }
 
-/// A load asked for by name, and the link that hands it to the menu-bar app.
+/// A load asked for by name.
 struct LoadRequest: Equatable {
     var name: String
     /// How long to wait for the windows of apps the load opens, in seconds.
@@ -66,7 +66,7 @@ struct LoadRequest: Equatable {
         var words = arguments
         var wait: Double?
         if let i = words.firstIndex(of: "--wait") {
-            guard i + 1 < words.count, let seconds = LoadURL.seconds(words[i + 1]) else { return nil }
+            guard i + 1 < words.count, let seconds = Self.seconds(words[i + 1]) else { return nil }
             wait = seconds
             words.removeSubrange(i...(i + 1))
         }
@@ -74,28 +74,6 @@ struct LoadRequest: Equatable {
         guard !name.isEmpty else { return nil }
         var request = LoadRequest(name: name)
         if let wait { request.wait = wait }
-        return request
-    }
-}
-
-/// `stagekeeper://load?name=<percent-encoded>&wait=N`.
-enum LoadURL {
-    static func make(_ request: LoadRequest) -> URL {
-        // Everything but unreserved characters is encoded, so no reader takes part of a name for
-        // a separator.
-        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-        let name = request.name.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
-        return URL(string: "stagekeeper://load?name=\(name)&wait=\(request.wait)")!
-    }
-
-    /// The request in a load link, or nil for any other link or one with no name. A missing or
-    /// unusable wait takes the default.
-    static func parse(_ url: URL) -> LoadRequest? {
-        guard url.scheme == "stagekeeper", url.host == "load",
-              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-              let name = items.first(where: { $0.name == "name" })?.value, !name.isEmpty else { return nil }
-        var request = LoadRequest(name: name)
-        if let wait = items.first(where: { $0.name == "wait" })?.value.flatMap(seconds) { request.wait = wait }
         return request
     }
 
@@ -112,13 +90,13 @@ enum LoadCommand {
     static let handedOver = "The menu-bar app is loading the layout. Its report will be a notification."
 
     /// A layout that does not exist or cannot be read throws before anything is printed or done.
-    static func run(_ request: LoadRequest, agentRunning: Bool, say: (String) -> Void, open: (URL) -> Bool,
+    static func run(_ request: LoadRequest, agentRunning: Bool, say: (String) -> Void, send: (AppRequest) throws -> Void,
                     load: (LoadRequest) throws -> LoadReport) throws {
         var request = request
         request.name = try NamedLayoutStore.load(name: request.name).name
         say(request.replaces)
         if agentRunning {
-            guard open(LoadURL.make(request)) else { throw StageError.other("Could not reach the menu-bar app.") }
+            try send(.load(request))
             say(handedOver)
         } else {
             say(try load(request).summary)

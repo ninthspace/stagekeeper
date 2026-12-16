@@ -97,6 +97,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.autoSaveTick()
         }
         startUpdateChecks()
+        requests = AppRequestWatcher { request in DispatchQueue.main.async { [weak self] in self?.handle(request) } }
 
         if !AX.isTrusted(prompt: true) {
             item.button?.title = " Needs Accessibility"
@@ -130,20 +131,25 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Links from the Dock apps (stagekeeper://switch/<stage id>), the settings link,
-    /// `stagekeeper restore` (stagekeeper://restore, with an optional `wait` in seconds) and
-    /// `stagekeeper layout load` (`LoadURL`).
+    /// Links from the Dock apps (stagekeeper://switch/<stage id>) and the settings link.
     func application(_ application: NSApplication, open urls: [URL]) {
-        if urls.contains(where: { $0.scheme == "stagekeeper" && $0.host == "settings" }) { showSettings() }
-        if let url = urls.first(where: { $0.scheme == "stagekeeper" && $0.host == "restore" }) {
-            let wait = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
-                .first { $0.name == "wait" }?.value.flatMap(Double.init)
-            restore(waitSeconds: wait)
+        for link in urls.compactMap(AppLink.parse) {
+            switch link {
+            case .settings: showSettings()
+            case .switchTo(let id): perform { try Actions.switchTo(id: id) }
+            }
         }
-        if let request = urls.lazy.compactMap(LoadURL.parse).first { load(request) }
-        for url in urls where url.scheme == "stagekeeper" && url.host == "switch" {
-            guard let id = UUID(uuidString: url.lastPathComponent) else { continue }
-            perform { try Actions.switchTo(id: id) }
+    }
+
+    /// What `stagekeeper restore` and `stagekeeper layout load` ask for.
+    private var requests: AppRequestWatcher?
+
+    private func handle(_ request: AppRequest) {
+        switch request {
+        case .restore(let wait):
+            guard started else { return notify("StageKeeper needs Accessibility permission to restore a layout.") }
+            restore(waitSeconds: wait)
+        case .load(let load): self.load(load)
         }
     }
 
@@ -182,7 +188,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startRadialMenu()
         DockApps.sync()
         refreshTitle()
-        if let request = loadWhenStarted { loadWhenStarted = nil; load(request) }
         applyPendingLoad()
     }
 
@@ -779,16 +784,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Loads
 
-    /// A load link that came before the app had started, as when the link itself opened the app.
-    private var loadWhenStarted: LoadRequest?
-
     /// Loads a named layout (`LoadRunner`) and posts its report.
     private func load(_ request: LoadRequest) {
-        guard started else {
-            // No menu-bar item yet: the app is still starting. With one, it waits for Accessibility.
-            if item == nil { loadWhenStarted = request } else { notify("StageKeeper needs Accessibility permission to load a layout.") }
-            return
-        }
+        guard started else { return notify("StageKeeper needs Accessibility permission to load a layout.") }
         guard !busy else { return notify(Self.busyMessage) }
         let asked = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
         let wait = waitControl(request.name)

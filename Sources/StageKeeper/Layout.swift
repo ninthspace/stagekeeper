@@ -93,6 +93,8 @@ enum Paths {
     /// Named layouts, one file each.
     static var layouts: URL { folder(directory.appendingPathComponent("Layouts", isDirectory: true)) }
     static var pendingLoads: URL { directory.appendingPathComponent("pending-loads.json") }
+    /// What the `stagekeeper` command asks of the menu-bar app (`AppRequests`).
+    static var requests: URL { folder(directory.appendingPathComponent("Requests", isDirectory: true)) }
     static var wallpapers: URL { folder(directory.appendingPathComponent("Wallpapers", isDirectory: true)) }
     static var engine: URL { directory.appendingPathComponent("engine.json") }
     static var recent: URL { directory.appendingPathComponent("recent.json") }

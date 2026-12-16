@@ -129,31 +129,6 @@ import Testing
 @Suite struct LoadCommandStory5Tests {
     private struct Failure: Error {}
 
-    @Test(arguments: ["A/B", "a b?#", "Work", "a+b&wait=1%20", "Ünï “q”"])
-    func aNameComesBackFromItsLink(_ name: String) throws {
-        let request = LoadRequest(name: name, wait: 20)
-        let url = LoadURL.make(request)
-        #expect(LoadURL.parse(url) == request)
-        #expect(url.absoluteString.hasPrefix("stagekeeper://load?name="))
-    }
-
-    @Test func theLinkIsPercentEncodedAndCarriesTheWait() {
-        #expect(LoadURL.make(LoadRequest(name: "a b?#/", wait: 20)).absoluteString
-            == "stagekeeper://load?name=a%20b%3F%23%2F&wait=20.0")
-    }
-
-    @Test func otherLinksAreNotLoads() throws {
-        for text in ["stagekeeper://restore?name=Work", "stagekeeper://load", "stagekeeper://load?name=", "https://load?name=Work"] {
-            #expect(LoadURL.parse(try #require(URL(string: text))) == nil, "\(text)")
-        }
-    }
-
-    @Test(arguments: ["", "&wait=", "&wait=soon", "&wait=nan", "&wait=inf", "&wait=-5"])
-    func anUnusableWaitTakesTheDefault(_ wait: String) throws {
-        let url = try #require(URL(string: "stagekeeper://load?name=Work\(wait)"))
-        #expect(LoadURL.parse(url) == LoadRequest(name: "Work", wait: 90))
-    }
-
     @Test func theArgumentsGiveTheNameAndTheWait() {
         #expect(LoadRequest.parse(arguments: ["Home and", "Work"]) == LoadRequest(name: "Home and Work", wait: 90))
         #expect(LoadRequest.parse(arguments: ["Work", "--wait", "5"]) == LoadRequest(name: "Work", wait: 5))
@@ -165,13 +140,13 @@ import Testing
     }
 
     /// What one run of the command said and did, in order.
-    private static func run(_ name: String, agentRunning: Bool, opens: Bool = true) throws -> (log: [String], opened: [URL]) {
+    private static func run(_ name: String, agentRunning: Bool, taken: Bool = true) throws -> (log: [String], sent: [AppRequest]) {
         var log: [String] = []
-        var opened: [URL] = []
+        var sent: [AppRequest] = []
         try LoadCommand.run(LoadRequest(name: name, wait: 20), agentRunning: agentRunning, say: { log.append($0) },
-                            open: { opened.append($0); log.append("open"); return opens },
+                            send: { sent.append($0); log.append("send"); if !taken { throw Failure() } },
                             load: { log.append("load \($0.name)"); return LoadReport(name: $0.name, full: 2) })
-        return (log, opened)
+        return (log, sent)
     }
 
     private static func saveWork() throws {
@@ -182,18 +157,18 @@ import Testing
     @Test func withTheAppRunningTheCommandHandsTheLoadOver() throws {
         try TemporaryRoots.with("01-04-5-hand-over") { _ in
             try Self.saveWork()
-            let (log, opened) = try Self.run("work", agentRunning: true)
-            #expect(log == [LoadRequest(name: "Work").replaces, "open", LoadCommand.handedOver])
-            #expect(opened == [LoadURL.make(LoadRequest(name: "Work", wait: 20))])
+            let (log, sent) = try Self.run("work", agentRunning: true)
+            #expect(log == [LoadRequest(name: "Work").replaces, "send", LoadCommand.handedOver])
+            #expect(sent == [.load(LoadRequest(name: "Work", wait: 20))])
         }
     }
 
     @Test func withoutTheAppTheCommandLoadsAndPrintsTheReport() throws {
         try TemporaryRoots.with("01-04-5-here") { _ in
             try Self.saveWork()
-            let (log, opened) = try Self.run("Work", agentRunning: false)
+            let (log, sent) = try Self.run("Work", agentRunning: false)
             #expect(log == [LoadRequest(name: "Work").replaces, "load Work", LoadReport(name: "Work", full: 2).summary])
-            #expect(opened.isEmpty)
+            #expect(sent.isEmpty)
         }
     }
 
@@ -202,13 +177,13 @@ import Testing
         for part in ["\"Work\"", "stages", "palette", "shortcuts", "bookmarks", "Dock apps"] { #expect(text.contains(part), "\(part)") }
     }
 
-    @Test func anUnknownLayoutStopsTheCommandBeforeItPrintsOrOpens() throws {
+    @Test func anUnknownLayoutStopsTheCommandBeforeItPrintsOrSends() throws {
         try TemporaryRoots.with("01-04-5-unknown") { _ in
             var did: [String] = []
             for running in [true, false] {
                 #expect(throws: NamedLayoutError.self) {
                     try LoadCommand.run(LoadRequest(name: "Work"), agentRunning: running, say: { did.append($0) },
-                                        open: { _ in did.append("open"); return true },
+                                        send: { _ in did.append("send") },
                                         load: { did.append("load"); return LoadReport(name: $0.name) })
                 }
             }
@@ -216,10 +191,10 @@ import Testing
         }
     }
 
-    @Test func aLinkThatDoesNotOpenIsAnError() throws {
+    @Test func aRequestThatIsNotTakenIsAnError() throws {
         try TemporaryRoots.with("01-04-5-no-open") { _ in
             try Self.saveWork()
-            #expect(throws: StageError.self) { try Self.run("Work", agentRunning: true, opens: false) }
+            #expect(throws: Failure.self) { try Self.run("Work", agentRunning: true, taken: false) }
         }
     }
 

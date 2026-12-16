@@ -226,7 +226,8 @@
 **Signal**: run-too-narrow — the targeted set left out DockAppsPruneStory3Tests and ManualCheckpointStory1Tests, which reach the changed Loading.swift, NamedLayouts.swift and AutoSave.swift (skills/do/SKILL.md The loop 4, test-runs.md The targeted set, audit round 1) — recurs: docs/overlays/do.md → "Every changed source file is searched for its suites" (a suite that calls a changed file was left out of the targeted set; the rule covered only Layout.swift) — raised 2026-12-16 — promoted 2026-12-16  
 **Satisfies**: FR6, FR7, FR8, FR11, FR17  
 **Effort**: high  
-**Amended**: only the active desktop restored — user decision (2026-12-08); fresh save first, runner with injected steps, URL encoding and running check, busy handling, pending removed after success and applied at start, FR11 folded in (2026-12-08) — cited: docs/reviews/01-review-named-layouts-epics.md
+**Amended**: only the active desktop restored — user decision (2026-12-08); fresh save first, runner with injected steps, URL encoding and running check, busy handling, pending removed after success and applied at start, FR11 folded in (2026-12-08) — cited: docs/reviews/01-review-named-layouts-epics.md  
+**Amended**: the command hands a load to the running app through a request file, not a `stagekeeper://load` link, and the app ignores that link; `LoadURL` and its tests are gone, and the tests of the hand-over now check the request sent (2026-12-16) — cited: user decision, docs/quick/01-quick-requests-without-links.md
 
 **Acceptance Criteria**:
 

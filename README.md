@@ -175,6 +175,7 @@ All in `~/Library/Application Support/StageKeeper/` unless noted:
 - `Layouts/`: the named layouts, one file each.
 - `Layouts/Backups/`: the newest three "Before load" backups.
 - `pending-loads.json`: the desktops a load has yet to set up, with the stages each gets and the ones it had. A file that cannot be read is kept as `pending-loads.unreadable.json` at the next load.
+- `Requests/`: what `stagekeeper restore` and `stagekeeper layout load` ask of the running app; each file is removed as it is taken.
 - `engine.json`: StageKeeper's stages: each desktop's stages, the current one, and the frames of hidden windows. Thrown away after a restart, when the stages are rebuilt from the saved layouts. A file that cannot be read is kept as `engine.unreadable.json`.
 - `settings.json`: palette and shortcuts.
 - `state.json`: bookmarks, the last layout loaded, and your own wallpaper for each screen and desktop.
@@ -263,7 +264,7 @@ Apps with native tabs (Ghostty, Finder) make each tab a window of its own, and A
 
 ### Permissions and signing
 
-- Switching stages from the Dock apps and `stagekeeper switch` goes through the menu-bar app (`stagekeeper://switch/<id>`), so those need no Accessibility permission of their own. The other commands read windows themselves and need it for the terminal.
+- Switching stages from the Dock apps and `stagekeeper switch` goes through the menu-bar app (`stagekeeper://switch/<id>`), so those need no Accessibility permission of their own. `stagekeeper restore` and `stagekeeper layout load` do too while it is running, through a file in `Requests/` in the app's support folder: any web page can open a link, so links only switch stage and open the settings. The other commands read windows themselves and need it for the terminal.
 - macOS ties the Accessibility permission to the code signature. An ad hoc signature changes with every build, so `make-signing-cert.sh` creates a self-signed certificate that keeps the permission across reinstalls. An entry allowed for an ad hoc build stays switched on but no longer applies; `tccutil reset Accessibility local.stagekeeper` clears it.
 
 ## Limits

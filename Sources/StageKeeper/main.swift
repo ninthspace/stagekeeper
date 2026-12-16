@@ -56,16 +56,15 @@ case "save":
 case "restore":
     var restorer = Restorer()
     var wait: Double?
-    if let i = args.firstIndex(of: "--wait"), i + 1 < args.count, let n = Double(args[i + 1]) { wait = n }
+    if let i = args.firstIndex(of: "--wait"), i + 1 < args.count { wait = LoadRequest.seconds(args[i + 1]) }
     let agentRunning = NSRunningApplication.runningApplications(withBundleIdentifier: "local.stagekeeper")
         .contains { $0.processIdentifier != getpid() && !$0.isTerminated }
     if agentRunning {
         // The menu-bar app restores, so its automatic save is held off while the restore waits.
-        var url = "stagekeeper://restore"
-        if let wait { url += "?wait=\(wait)" }
-        NSWorkspace.shared.open(URL(string: url)!)
-        print("The menu-bar app is restoring the layout.")
-        exit(0)
+        runCLI {
+            try AppRequests.send(.restore(wait: wait))
+            print("The menu-bar app is restoring the layout.")
+        }
     }
     if let wait { restorer.waitSeconds = wait }
     runCLI {
@@ -121,7 +120,7 @@ case "layout":
         runCLI {
             let running = AgentCheck.agentRunning(stateFile: Paths.stages) { AgentCheck.isAgent(pid: $0, ownPid: getpid()) }
             // `Log.write` echoes to the terminal.
-            try LoadCommand.run(request, agentRunning: running, say: Log.write, open: { NSWorkspace.shared.open($0) }) { request in
+            try LoadCommand.run(request, agentRunning: running, say: Log.write, send: { try AppRequests.send($0) }) { request in
                 try LoadRunner.run(steps: LoadRunner.steps(for: request, host: .init(
                     begin: {},
                     // No menu-bar app is running, so the file names none.

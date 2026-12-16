@@ -15,7 +15,8 @@
 **Started**: cpm-next 0.26.0 (2026-12-08)  
 **Test run**: 2 (0 full, 2 targeted) — targeted — swift test --filter 'ManualCheckpointStory1Tests|MovableFileRootStory1Tests|FilesWrittenInOnePieceStory2Tests|ClosedStageStory3Tests|MatchedWithWindowsStory3Tests|SettingsReloadStory4Tests|NumberedTests|StagesFileStory2Tests': 75 passed, 0 failed in 7s — tree f6b82db469191026d3cb7afcec4bd98035233ad1 — — Sources/StageKeeper/Layout.swift → deferred full run; Sources/StageKeeper/Settings.swift → deferred full run; Sources/StageKeeper/Restore.swift → deferred full run; Sources/StageKeeper/MenuBar.swift → deferred full run; Sources/StageKeeper/Radial.swift → deferred full run; Sources/StageKeeper/main.swift → deferred full run; Tests/StageKeeperTests/01-02-epic-working-layout-autosave-1-ManualCheckpointTests.swift → ManualCheckpointStory1Tests  
 **Audit**: pass (2026-12-08)
-**Amended**: loadAll excludes `.saved.json`; every caller's write kind; identity edits reach the manual save; migration named; restore handed to the menu-bar app (2026-12-08) — cited: docs/reviews/01-review-named-layouts-epics.md
+**Amended**: loadAll excludes `.saved.json`; every caller's write kind; identity edits reach the manual save; migration named; restore handed to the menu-bar app (2026-12-08) — cited: docs/reviews/01-review-named-layouts-epics.md  
+**Amended**: `stagekeeper restore` hands the restore to the running app through a request file, not a `stagekeeper://restore` link, and the app ignores that link (2026-12-16) — cited: user decision, docs/quick/01-quick-requests-without-links.md
 
 **Acceptance Criteria**:
 

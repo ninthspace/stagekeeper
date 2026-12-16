@@ -26,20 +26,32 @@ enum Pins {
     static func load() -> [Pin] { AgentState.load().pins ?? [] }
 
     /// Pinned windows on the desktop showing now, as live window IDs. A pin from an earlier boot
-    /// is matched by app and title and updated to this boot's window ID. A pin whose window has
-    /// closed is dropped. The bookmarks are read and written in one `AgentState.update`, so a
-    /// bookmark added or loaded meanwhile is not written over.
-    static func resolve(_ snapshot: Snapshot) -> [CGWindowID] {
+    /// is matched by app and title and updated to this boot's window ID. The bookmarks are read
+    /// and written in one `AgentState.update`, so a bookmark added or loaded meanwhile is not
+    /// written over.
+    ///
+    /// A pin is dropped only when the window server no longer has its window, as a window leaves
+    /// its stage (`Engine.stages`). The snapshot alone does not show that a window has closed: it
+    /// leaves out minimised windows, windows on another desktop, and every window of an app that
+    /// did not answer Accessibility. Such a window is returned although the snapshot lacks it, so
+    /// a stage switch made meanwhile still carries it. `existing` is the window server's windows,
+    /// read when needed if not given; an empty set means they could not be read.
+    static func resolve(_ snapshot: Snapshot, existing: Set<CGWindowID>? = nil) -> [CGWindowID] {
         let desktop = Desktops.current().key
         var ids: [CGWindowID] = []
         try? AgentState.update { state in
             ids = []
             guard let pins = state.pins, !pins.isEmpty else { return }
+            lazy var open = existing ?? Set(Snapshot.serverWindows().keys)
             state.pins = pins.compactMap { pin in
                 guard pin.desktop == desktop else { return pin }
                 if System.sameBoot(pin.bootTime), let live = snapshot.windows[pin.windowID], live.bundleID == pin.bundleID {
                     ids.append(live.id)
                     if live.title != pin.title { return Pin(window: live, desktop: desktop) }
+                    return pin
+                }
+                if System.sameBoot(pin.bootTime), snapshot.windows[pin.windowID] == nil, open.isEmpty || open.contains(pin.windowID) {
+                    ids.append(pin.windowID)
                     return pin
                 }
                 if let live = snapshot.windows.values.first(where: { $0.bundleID == pin.bundleID && $0.title == pin.title && !ids.contains($0.id) }) {

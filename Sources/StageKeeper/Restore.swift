@@ -1,13 +1,114 @@
 import AppKit
 
-struct RestoreReport {
-    var stages = 0
+/// How each stage of one desktop's layout came out of a restore. Pure.
+struct RestoreReport: Equatable {
+    /// Stages set up with every saved window found.
+    var full = 0
+    /// Stages set up with some saved windows found and some missing.
+    var partly = 0
+    /// Stages, not closed, none of whose saved windows was found.
+    var noWindows = 0
+    /// Closed stages, kept for their label or colour with no open windows.
+    var closed = 0
+    /// The saved windows not found, as `App “title”`, in layout order.
     var missingWindows: [String] = []
 
+    /// `matched` is `Matcher.match`'s result for `layout`: one row per stage, one entry per saved window.
+    static func make(layout: Layout, matched: [[CGWindowID?]]) -> RestoreReport {
+        var report = RestoreReport()
+        for (s, stage) in layout.stages.enumerated() {
+            if stage.closed == true {
+                report.closed += 1
+                continue
+            }
+            let row = s < matched.count ? matched[s] : []
+            let found = stage.windows.indices.filter { $0 < row.count && row[$0] != nil }
+            if !stage.windows.isEmpty && found.count == stage.windows.count {
+                report.full += 1
+            } else if found.isEmpty {
+                report.noWindows += 1
+            } else {
+                report.partly += 1
+            }
+            for (w, window) in stage.windows.enumerated() where !found.contains(w) {
+                report.missingWindows.append("\(window.appName) “\(window.title)”")
+            }
+        }
+        return report
+    }
+
     var summary: String {
-        var parts = ["Rebuilt \(stages) stages from the save."]
-        if !missingWindows.isEmpty { parts.append("Windows not found: \(missingWindows.joined(separator: "; ")).") }
+        var parts = ["Rebuilt this desktop's stages from the save:"]
+        parts.append(LoadReport.describe(full: full, partly: partly, noWindows: noWindows, closed: closed,
+                                         missing: missingWindows))
         return parts.joined(separator: " ")
+    }
+}
+
+/// What a load of a named layout did, counted by stage: the restored desktops' stages by how many
+/// of their windows were found, every stage of a pending desktop as pending, and every stage of a
+/// desktop that no longer exists as skipped. Pure.
+struct LoadReport: Equatable {
+    var name: String
+    var full = 0
+    var partly = 0
+    var noWindows = 0
+    var closed = 0
+    var pending = 0
+    var skipped = 0
+    var missingWindows: [String] = []
+    /// The pending desktops' numbers, in order.
+    var pendingDesktops: [Int] = []
+
+    /// `restores` holds the restore plan of each desktop restored, by desktop key; `numbers` the
+    /// number the user sees for each desktop (Desktop 1, 2, …), by key. A desktop the plan
+    /// restores with no plan in `restores` had none of its windows found.
+    static func make(plan: LoadPlan, restores: [String: RestorePlan], numbers: [String: Int]) -> LoadReport {
+        var report = LoadReport(name: plan.layout.name)
+        for key in plan.layout.desktops.keys.sorted(by: { (numbers[$0] ?? .max, $0) < (numbers[$1] ?? .max, $1) }) {
+            guard let layout = plan.layout.desktops[key] else { continue }
+            if plan.pending.contains(key) {
+                report.pending += layout.stages.count
+                if let number = numbers[key] { report.pendingDesktops.append(number) }
+            } else if plan.skip.contains(key) {
+                report.skipped += layout.stages.count
+            } else {
+                let restored = RestoreReport.make(layout: layout, matched: restores[key]?.matched ?? [])
+                report.full += restored.full
+                report.partly += restored.partly
+                report.noWindows += restored.noWindows
+                report.closed += restored.closed
+                report.missingWindows += restored.missingWindows
+            }
+        }
+        return report
+    }
+
+    var total: Int { full + partly + noWindows + closed + pending + skipped }
+
+    /// One line for the log and the notification, naming each bucket that has a stage in it.
+    var summary: String {
+        var parts = ["Loaded the layout “\(name)”:"]
+        parts.append(Self.describe(full: full, partly: partly, noWindows: noWindows, closed: closed,
+                                   missing: missingWindows, pending: pending, skipped: skipped))
+        for number in pendingDesktops { parts.append("Desktop \(number) is set up when you go there.") }
+        return parts.joined(separator: " ")
+    }
+
+    /// The non-zero buckets, as one sentence ending in a full stop.
+    static func describe(full: Int, partly: Int, noWindows: Int, closed: Int, missing: [String],
+                         pending: Int = 0, skipped: Int = 0) -> String {
+        func stages(_ n: Int) -> String { n == 1 ? "1 stage" : "\(n) stages" }
+        var parts: [String] = []
+        if full > 0 { parts.append("\(stages(full)) set up with every window") }
+        if partly > 0 { parts.append("\(stages(partly)) set up with some windows missing") }
+        if noWindows > 0 { parts.append("\(stages(noWindows)) with no windows found") }
+        if closed > 0 { parts.append("\(stages(closed)) kept with no open windows") }
+        if pending > 0 { parts.append("\(stages(pending)) pending") }
+        if skipped > 0 { parts.append("\(stages(skipped)) skipped because the desktop is gone") }
+        var sentence = parts.isEmpty ? "no stages." : parts.joined(separator: "; ") + "."
+        if !missing.isEmpty { sentence += " Windows not found: \(missing.joined(separator: "; "))." }
+        return sentence
     }
 }
 
@@ -77,18 +178,15 @@ struct Restorer {
                                  snapshot: snapshot)
             Engine.rebuild(plan, snapshot: snapshot)
 
-            var report = RestoreReport()
+            let report = RestoreReport.make(layout: layout, matched: plan.matched)
             for (s, stage) in layout.stages.enumerated() where stage.closed != true {
                 for (w, id) in plan.matched[s].enumerated() {
                     if let id, let live = snapshot.windows[id] {
                         // Point the save at this boot's windows so labels follow them.
                         layout.stages[s].windows[w].windowID = id
                         layout.stages[s].windows[w].title = live.title
-                    } else if id == nil {
-                        report.missingWindows.append("\(stage.windows[w].appName) “\(stage.windows[w].title)”")
                     }
                 }
-                if plan.matched[s].contains(where: { $0 != nil }) { report.stages += 1 }
             }
             layout.bootTime = System.bootTime
             try LayoutStore.write(layout, kind: .working)

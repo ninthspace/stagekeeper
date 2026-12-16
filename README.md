@@ -69,7 +69,7 @@ Mission Control shows hidden windows too, small, because they sit in the screen'
 
 ## Bookmarked windows
 
-**Bookmark <App> Window** bookmarks the window you are working in. A bookmarked window moves with you: each time you switch stages on its desktop, by any means, it joins the stage you switch to and stays where it is on screen. A stage left with only bookmarked windows goes. **Fetch Bookmarked Windows** (⌃⌥0, available while a window is bookmarked) moves bookmarked windows that are in other stages, for example one moved there with Move, into the stage you are in. **Bookmarked Windows** lists the bookmarks; choose one to remove it. A closed window loses its bookmark, and bookmarks are matched by app and window title after a restart. Bookmarked windows stay on their own desktop.
+**Bookmark <App> Window** bookmarks the window you are working in. A bookmarked window moves with you: each time you switch stages on its desktop, by any means, it joins the stage you switch to and stays where it is on screen. A stage left with only bookmarked windows goes. **Fetch Bookmarked Windows** (⌃⌥0, available while a window is bookmarked) moves bookmarked windows that are in other stages, for example one moved there with Move, into the stage you are in. **Bookmarked Windows** lists the bookmarks; choose one to remove it. A closed window loses its bookmark; a minimised one, or one whose app is slow to answer, keeps it. Bookmarks are matched by app and window title after a restart. Bookmarked windows stay on their own desktop.
 
 ## Desktops
 
@@ -200,7 +200,7 @@ Tried and dropped:
 
 ### Tabs
 
-Apps with native tabs (Ghostty, Finder) make each tab a window of its own, and Accessibility lists only the selected tab. A background tab looks new when it comes forward, so a new window that shares the frame of another window of the same app joins that window's stage; in the hiding corner, where every hidden window shares the corner, the size decides. Moving a window to another stage takes the stage's unlisted windows of the same app with it, as those are its background tabs.
+Apps with native tabs (Ghostty, Finder) make each tab a window of its own, and Accessibility lists only the selected tab. A background tab looks new when it comes forward, so a new window that shares the frame of another window of the same app joins that window's stage; in the hiding corner, where every hidden window shares the corner, the size decides. Moving a window to another stage takes the stage's unlisted windows of the same app with it, as those are its background tabs. Only the selected tab of a hidden group has its position recorded, so when another tab is selected while the group is hidden, that tab takes the record from the unlisted window of the same app and size in its stage.
 
 ### Desktops
 

@@ -49,12 +49,13 @@
 
 ## Restore takes a layout and a desktop
 **Story**: 2  
-**Status**: In Progress  
+**Status**: Complete  
 **Blocked by**: —  
 **Started**: cpm-next 0.26.0 (2026-12-08)  
 **Probed**: `AXUIElementCreateApplication(getpid())` gives an element with no Accessibility call made → an `AXUIElement` is returned (swiftc script, run/probe3.swift, taken for 01-01 Story 3 in this session) (2026-12-08)  
 **Inline change**: criterion 2's "stages that got windows" counts the layout stages with a label or colour, the only ones whose saved ID the engine keeps (`Engine.adopt`, run by the working write after a restore, clears any other); closed stages always have one (2026-12-08)  
-**Test run**: 3 (0 full, 3 targeted) — targeted — swift test --filter 'RestorePlanStory2Tests|RestorePlanUnidentifiedStory2Tests|ClosedStageStory3Tests': 25 passed, 0 failed in 4s — tree fca104ef521cc1b656a619db664d98434d25aa07 — — Sources/StageKeeper/Restore.swift → RestorePlanStory2Tests, RestorePlanUnidentifiedStory2Tests, ClosedStageStory3Tests; Tests/StageKeeperTests/01-04-epic-loading-named-layouts-2-RestorePlanTests.swift → RestorePlanStory2Tests, RestorePlanUnidentifiedStory2Tests; Sources/StageKeeper/Engine.swift → deferred full run; Sources/StageKeeper/MenuBar.swift → deferred full run; Sources/StageKeeper/main.swift → deferred full run  
+**Test run**: 4 (0 full, 4 targeted) — targeted — swift test --filter 'RestorePlanStory2Tests|RestorePlanUnidentifiedStory2Tests|ClosedStageStory3Tests': 25 passed, 0 failed in 3s — tree beeb6330d67a06969dc7fc1b6af2d899e572cff2 — — Sources/StageKeeper/Restore.swift → RestorePlanStory2Tests, RestorePlanUnidentifiedStory2Tests, ClosedStageStory3Tests; Tests/StageKeeperTests/01-04-epic-loading-named-layouts-2-RestorePlanTests.swift → RestorePlanStory2Tests, RestorePlanUnidentifiedStory2Tests; Sources/StageKeeper/Engine.swift → deferred full run; Sources/StageKeeper/MenuBar.swift → deferred full run; Sources/StageKeeper/main.swift → deferred full run  
+**Audit**: pass (2026-12-11)  
 **Satisfies**: FR7, FR9  
 **Effort**: high  
 **Amended**: plan takes the engine state, rebuild consumes the plan, frames in the plan, saved-ID result, proofs split (2026-12-08) — cited: docs/reviews/01-review-named-layouts-epics.md
@@ -88,7 +89,7 @@
 - `Restorer.run(layout:desktop:)` runs every step inside `Desktops.acting(as: desktop)` and reads no layout from `LayoutStore`. `[manual]`
   - Evidence: read in the code: the whole body of `Restorer.run(layout:desktop:)` (Sources/StageKeeper/Restore.swift:64) is one `Desktops.acting(as: desktop)` closure; its only `LayoutStore` call is `LayoutStore.write(layout, kind: .working)` at :89; the callers load the manual save and pass it in (`LayoutStore.loadManual` in Sources/StageKeeper/MenuBar.swift `runRestore` and Sources/StageKeeper/main.swift `restore`) — red: n/a — static
 - In the running app, **Restore Layout** rebuilds this desktop's stages from the last manual save. `[manual]`
-  - Waiting on user: a hands-off slot (memory: window experiments). With the new build installed: Save Layout, move a window to another stage, then Restore Layout; the window goes back to its saved stage, and the log shows "Rebuilt this desktop's stages from the save."
+  - Evidence (user, 2026-12-11): with the build of 7092e6b installed, the user did Save Layout, moved the front Ghostty window to another stage, then Restore Layout; the window went back to its saved stage, and the log shows "Saved 12 stages, 19 windows." (09:59:31), the move (09:59:53) and "Rebuilt this desktop's stages from the save." (10:00:00) — red: n/a — user
 
 ### Plan, rebuild, run
 **Task**: 2.1  
@@ -178,8 +179,11 @@
 
 ## Load report
 **Story**: 4  
-**Status**: Pending  
+**Status**: Complete  
 **Blocked by**: Story 1, Story 2  
+**Started**: cpm-next 0.27.0 (2026-12-11)  
+**Test run**: 1 (0 full, 1 targeted) — targeted — swift test --filter 'LoadReportStory4Tests|RestorePlanStory2Tests|RestorePlanUnidentifiedStory2Tests|ClosedStageStory3Tests': 31 passed, 0 failed in 2s — tree 6617d30103825bcc8eed44929d5b4e4656a58512 — Sources/StageKeeper/Restore.swift → LoadReportStory4Tests, RestorePlanStory2Tests, RestorePlanUnidentifiedStory2Tests, ClosedStageStory3Tests; Tests/StageKeeperTests/01-04-epic-loading-named-layouts-4-LoadReportTests.swift → LoadReportStory4Tests  
+**Audit**: pass (2026-12-11)  
 **Satisfies**: FR10  
 **Amended**: no-windows bucket, second fixture, desktop numbers as input (2026-12-08) — cited: docs/reviews/01-review-named-layouts-epics.md
 
@@ -194,13 +198,16 @@
   - skipped.
 
   Fixture 1 has one stage of each. It counts 1 in each bucket, names the missing windows, and the counts add up to the 6 stages. Fixture 2 has 2 full, 0 partly, 1 no windows, 0 closed, 2 pending and 1 skipped. It gives exactly those counts. `[unit]`
+  - Evidence: fixtureOneCountsOneStageInEachBucket, Tests/StageKeeperTests/01-04-epic-loading-named-layouts-4-LoadReportTests.swift:77; fixtureOneNamesTheMissingWindows, Tests/StageKeeperTests/01-04-epic-loading-named-layouts-4-LoadReportTests.swift:88; fixtureTwoGivesExactlyItsCounts, Tests/StageKeeperTests/01-04-epic-loading-named-layouts-4-LoadReportTests.swift:92 — red: Expectation failed: (report.full → 2) == 1 at :79 with mutation of Sources/StageKeeper/Restore.swift:26: a stage with any window found counts as fully matched (`found.count == stage.windows.count` → `!found.isEmpty`)
 
 - `LoadReport.summary` names each non-zero bucket and no zero bucket. It names pending desktops by the numbers passed in ("Desktop 3 is set up when you go there"). `[unit]`
+  - Evidence: summaryNamesEachNonZeroBucketAndNoZeroBucket, Tests/StageKeeperTests/01-04-epic-loading-named-layouts-4-LoadReportTests.swift:101; summaryNamesEveryBucketOfFixtureOne, Tests/StageKeeperTests/01-04-epic-loading-named-layouts-4-LoadReportTests.swift:111; summaryNamesPendingDesktopsByTheNumbersPassedIn, Tests/StageKeeperTests/01-04-epic-loading-named-layouts-4-LoadReportTests.swift:121 — red: Expectation failed: (summary → "Loaded the layout “Work”: 2 stages set up with every window; 1 stage with no windows found; …").contains("2 stages pending") at :105 with mutation of Sources/StageKeeper/Restore.swift:107: the pending bucket is left out of the summary (`pending > 0` → `pending > 99`)
+  - Evidence: summaryNamesEachNonZeroBucketAndNoZeroBucket, Tests/StageKeeperTests/01-04-epic-loading-named-layouts-4-LoadReportTests.swift:107 [control] — red: Expectation failed: !((summary → "… 0 stages set up with some windows missing; …").contains("some windows missing")) at :107 with mutation of Sources/StageKeeper/Restore.swift:104: the partly-matched bucket is named when empty (`partly > 0` → `partly >= 0`)
 
 ### Report
 **Task**: 4.1  
 **Description**: Replace `RestoreReport`'s any-window count with per-stage buckets.  
-**Status**: Pending
+**Status**: Complete
 
 ---
 

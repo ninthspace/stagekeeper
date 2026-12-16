@@ -649,7 +649,7 @@ enum Actions {
     static func fetchPinned() throws {
         let snapshot = try Snapshot.take()
         guard let home = frontWindow(snapshot) else { throw StageError.other("There is no current stage to fetch into.") }
-        let away = Pins.resolve(snapshot).filter { !snapshot.current.contains($0) }
+        let away = Pins.resolve(snapshot).filter { snapshot.windows[$0] != nil && !snapshot.current.contains($0) }
         guard !away.isEmpty else { throw StageError.other("No bookmarked windows are in other stages on this desktop.") }
         try Engine.move(away, toStageWith: home, snapshot: snapshot)
         Engine.bringForward(home, snapshot: snapshot)

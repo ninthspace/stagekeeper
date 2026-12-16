@@ -76,4 +76,43 @@ import Testing
         let tabs = Engine.backgroundTabs(of: 19879, in: [19879, 20963, 22846], listed: [19879, 20963], server: Self.windows)
         #expect(tabs == [22846])
     }
+
+    // The case seen on 2026-12-16: tab 700 was selected when its stage was hidden, so it holds the
+    // record; tab 701 was then selected in the hidden group, and was moved to the middle of the
+    // screen until 700 was selected again.
+
+    private static func hiddenGroup() -> Engine.DesktopState {
+        var state = desktop()
+        state.stages.append(Engine.Stage(windows: [700, 701], savedID: nil))
+        state.hidden["700"] = SavedRect(frame)
+        return state
+    }
+
+    private static let hiddenWindows = windows.merging(server([700: (ghostty, corner), 701: (ghostty, corner)])) { $1 }
+
+    @Test func aTabSelectedWhileItsGroupIsHiddenTakesTheGroupsFrame() {
+        var desktop = Self.hiddenGroup()
+        Engine.takeTabGroupFrame(for: 701, size: Self.corner.size, in: &desktop, listed: [14039, 701], server: Self.hiddenWindows)
+        #expect(desktop.hidden == ["701": SavedRect(Self.frame)])
+    }
+
+    @Test func aListedHiddenWindowKeepsItsOwnFrame() {
+        var desktop = Self.hiddenGroup()
+        Engine.takeTabGroupFrame(for: 701, size: Self.corner.size, in: &desktop, listed: [700, 701], server: Self.hiddenWindows)
+        #expect(desktop.hidden == ["700": SavedRect(Self.frame)])
+    }
+
+    @Test func aFrameOfAnotherSizeAppOrStageIsNotTaken() {
+        let before = Self.hiddenGroup()
+        var desktop = before
+        Engine.takeTabGroupFrame(for: 701, size: CGSize(width: 900, height: 600), in: &desktop, listed: [701], server: Self.hiddenWindows)
+        #expect(desktop.hidden == before.hidden)
+
+        let otherApp = Self.hiddenWindows.merging(Self.server([700: (Self.other, Self.corner)])) { $1 }
+        Engine.takeTabGroupFrame(for: 701, size: Self.corner.size, in: &desktop, listed: [701], server: otherApp)
+        #expect(desktop.hidden == before.hidden)
+
+        Engine.takeTabGroupFrame(for: 22081, size: Self.corner.size, in: &desktop, listed: [22081], server: Self.hiddenWindows)
+        #expect(desktop.hidden == before.hidden)
+    }
 }

@@ -35,7 +35,7 @@ import Testing
                 Thread.sleep(forTimeInterval: 0.1)
                 roots.bind {
                     Desktops.acting(as: Desktop(key: F.deskActive, number: 1, spaceID: 0)) {
-                        _ = Pins.resolve(Self.noWindows)
+                        _ = Pins.resolve(Self.noWindows, existing: [1])
                     }
                 }
                 group.leave()

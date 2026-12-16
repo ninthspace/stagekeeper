@@ -526,7 +526,9 @@ enum Engine {
                     } else if desktop.isHidden(id) {
                         planShow(id, in: &desktop, windows: snapshot.windows, moves: &moves)
                     } else if !showing {
-                        lost.append(window)
+                        let planned = moves.count
+                        planShow(id, in: &desktop, windows: snapshot.windows, moves: &moves)
+                        if moves.count == planned { lost.append(window) }
                     }
                 }
             }
@@ -777,9 +779,32 @@ enum Engine {
     /// Plans a hidden window's move back. Its record is kept until the window can be moved, so a
     /// window an app did not report this time is moved on a later try.
     private static func planShow(_ id: CGWindowID, in desktop: inout DesktopState, windows: [CGWindowID: LiveWindow], moves: inout [Move]) {
-        guard let window = windows[id], let frame = desktop.hidden[String(id)] else { return }
+        guard let window = windows[id] else { return }
+        if !desktop.isHidden(id), Screens.visibleFraction(of: window.frame) < 0.1 {
+            takeTabGroupFrame(for: id, size: window.frame.size, in: &desktop, listed: Set(windows.keys), server: Snapshot.serverWindows())
+        }
+        guard let frame = desktop.hidden[String(id)] else { return }
         desktop.hidden.removeValue(forKey: String(id))
         moves.append((window.element, frame.cgRect))
+    }
+
+    /// Gives `id`, a window in the hiding corner with no record, the record of the tab that was
+    /// selected when its tab group was hidden. Accessibility lists only a group's selected tab, so
+    /// only that tab gets a record; when another tab is selected while the group is hidden (going
+    /// straight to a Ghostty session does this), the listed window has none and the record is on a
+    /// window no longer listed. That window is of the same app, in the same stage, with a record
+    /// of the same size. The record moves, so it is not applied again when the first tab is
+    /// next selected. Does nothing when there is no such window.
+    static func takeTabGroupFrame(for id: CGWindowID, size: CGSize, in desktop: inout DesktopState, listed: Set<CGWindowID>,
+                                  server: [CGWindowID: Snapshot.ServerWindow]) {
+        guard !desktop.isHidden(id), let index = desktop.stageIndex(of: id), let pid = server[id]?.pid else { return }
+        let tab = desktop.stages[index].windows.first { other in
+            guard other != id, !listed.contains(other), server[other]?.pid == pid,
+                  let frame = desktop.hidden[String(other)]?.cgRect else { return false }
+            return abs(frame.width - size.width) < 2 && abs(frame.height - size.height) < 2
+        }
+        guard let tab else { return }
+        desktop.hidden[String(id)] = desktop.hidden.removeValue(forKey: String(tab))
     }
 
     private static func perform(_ moves: [Move]) {

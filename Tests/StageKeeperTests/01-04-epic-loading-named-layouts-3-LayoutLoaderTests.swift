@@ -307,7 +307,7 @@ import Testing
             try F.writeState(pins: [thisBoot], wallpapers: F.originalWallpapers, migrated: true)
 
             Desktops.acting(as: Desktop(key: F.deskActive, number: 1, spaceID: 0)) {
-                _ = Pins.resolve(Self.noWindows)
+                _ = Pins.resolve(Self.noWindows, existing: [1])
             }
 
             #expect(try F.readState().pins ?? [] == [])
